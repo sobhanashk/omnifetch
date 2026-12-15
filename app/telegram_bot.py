@@ -1,0 +1,360 @@
+"""Telegram Bot handler supporting both cPanel webhook and local long-polling."""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from app.config import settings
+from app.downloader import download_media
+from app.extractors.browser_extractor import is_playwright_available
+from app.extractors.pipeline import extract_media
+from app.models import ExtractResult, MediaFormat
+from app.security import sign_token
+
+logger = logging.getLogger(__name__)
+
+_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+
+
+class _SessionCache:
+    """Thread-safe TTL cache mapping short IDs to ExtractResult for callback buttons."""
+
+    def __init__(self, ttl_seconds: int = 1800) -> None:
+        self._ttl = ttl_seconds
+        self._data: dict[str, tuple[float, ExtractResult]] = {}
+        self._lock = threading.Lock()
+
+    def put(self, result: ExtractResult) -> str:
+        sid = uuid.uuid4().hex[:10]
+        now = time.time()
+        with self._lock:
+            expired = [k for k, (ts, _) in self._data.items() if now - ts > self._ttl]
+            for k in expired:
+                self._data.pop(k, None)
+            self._data[sid] = (now, result)
+        return sid
+
+    def get(self, sid: str) -> ExtractResult | None:
+        with self._lock:
+            entry = self._data.get(sid)
+            if not entry:
+                return None
+            ts, res = entry
+            if time.time() - ts > self._ttl:
+                self._data.pop(sid, None)
+                return None
+            return res
+
+
+class TelegramBotService:
+    """Synchronous httpx-based Telegram Bot API service (Passenger WSGI safe)."""
+
+    def __init__(self, token: str | None = None) -> None:
+        self.token = (token if token is not None else settings.telegram_bot_token).strip()
+        self._cache = _SessionCache()
+        self._pool = ThreadPoolExecutor(max_workers=4)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.token)
+
+    def _api_url(self, method: str) -> str:
+        return f"https://api.telegram.org/bot{self.token}/{method}"
+
+    def _call(
+        self,
+        method: str,
+        payload: dict[str, Any] | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        if not self.token:
+            return {"ok": False, "description": "TELEGRAM_BOT_TOKEN not configured"}
+        with httpx.Client(timeout=timeout, proxy=settings.proxy_url) as client:
+            resp = client.post(self._api_url(method), json=payload or {})
+            return resp.json()
+
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+        disable_web_page_preview: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": disable_web_page_preview,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        return self._call("sendMessage", payload)
+
+    def edit_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        return self._call("editMessageText", payload)
+
+    def answer_callback(self, callback_query_id: str, text: str = "") -> None:
+        self._call("answerCallbackQuery", {"callback_query_id": callback_query_id, "text": text})
+
+    def send_media_file(self, chat_id: int, file_path: Path, caption: str, is_audio: bool = False) -> dict[str, Any]:
+        suffix = file_path.suffix.lower()
+        if is_audio:
+            method, field = "sendAudio", "audio"
+        elif suffix in {".mp4", ".mov", ".m4v"}:
+            method, field = "sendVideo", "video"
+        else:
+            method, field = "sendDocument", "document"
+
+        with httpx.Client(timeout=180.0, proxy=settings.proxy_url) as client:
+            with open(file_path, "rb") as fh:
+                files = {field: (file_path.name, fh)}
+                data = {"chat_id": str(chat_id), "caption": caption[:1024]}
+                if method == "sendVideo":
+                    data["supports_streaming"] = "true"
+                resp = client.post(self._api_url(method), data=data, files=files)
+                return resp.json()
+
+    def set_webhook(self, public_base_url: str, secret: str) -> dict[str, Any]:
+        hook_url = f"{public_base_url.rstrip('/')}/telegram/webhook/{secret}"
+        return self._call("setWebhook", {"url": hook_url, "drop_pending_updates": False})
+
+    def delete_webhook(self) -> dict[str, Any]:
+        return self._call("deleteWebhook", {"drop_pending_updates": False})
+
+    def _is_authorized(self, user_id: int | None) -> bool:
+        allowed = settings.telegram_allowed_users
+        if not allowed:
+            return True
+        return user_id is not None and user_id in allowed
+
+    def process_update(self, update: dict[str, Any], async_exec: bool = True) -> None:
+        """Process a single Telegram Update object."""
+        if "message" in update:
+            msg = update["message"]
+            chat_id = msg.get("chat", {}).get("id")
+            user_id = msg.get("from", {}).get("id")
+            text = (msg.get("text") or msg.get("caption") or "").strip()
+            if not chat_id:
+                return
+            if not self._is_authorized(user_id):
+                self.send_message(chat_id, "Unauthorized user.")
+                return
+            if async_exec:
+                self._pool.submit(self._handle_message, chat_id, text)
+            else:
+                self._handle_message(chat_id, text)
+
+        elif "callback_query" in update:
+            cq = update["callback_query"]
+            cq_id = cq.get("id", "")
+            user_id = cq.get("from", {}).get("id")
+            msg = cq.get("message") or {}
+            chat_id = msg.get("chat", {}).get("id")
+            message_id = msg.get("message_id")
+            data = cq.get("data") or ""
+            if not chat_id or not message_id:
+                return
+            if not self._is_authorized(user_id):
+                self.answer_callback(cq_id, "Unauthorized.")
+                return
+            self.answer_callback(cq_id, "Processing...")
+            if async_exec:
+                self._pool.submit(self._handle_callback, chat_id, message_id, data)
+            else:
+                self._handle_callback(chat_id, message_id, data)
+
+    def _handle_message(self, chat_id: int, text: str) -> None:
+        if text.startswith("/start") or text.startswith("/help"):
+            self.send_message(
+                chat_id,
+                "Universal Video Downloader Bot\n\n"
+                "Send any video page URL (X.com, Reddit, YouTube, TikTok, HLS .m3u8, "
+                "or custom/third-party streaming websites).\n\n"
+                "Commands:\n"
+                "/deep <url> - Force deep iframe + script scan\n"
+                "/status - Check server engines\n"
+                "/help - Show this help",
+            )
+            return
+
+        if text.startswith("/status"):
+            pw_state = "available" if is_playwright_available() else "not installed"
+            ff_state = "available" if settings.ffmpeg_path else "missing (pure-Python HLS active)"
+            self.send_message(
+                chat_id,
+                f"Engine Status:\n"
+                f"- ffmpeg: {ff_state}\n"
+                f"- playwright: {pw_state}\n"
+                f"- max TG upload: {settings.max_tg_file_mb} MB",
+            )
+            return
+
+        force_deep = text.startswith("/deep")
+        urls = _URL_RE.findall(text)
+        if not urls:
+            self.send_message(chat_id, "Send a valid http:// or https:// video URL.")
+            return
+
+        target_url = urls[0].rstrip(".,)>]")
+        status_msg = self.send_message(chat_id, f"Analyzing URL...\n{target_url}")
+        msg_id = status_msg.get("result", {}).get("message_id")
+
+        try:
+            result = extract_media(target_url, deep=True, use_browser=True if force_deep else None)
+        except Exception as exc:
+            err_text = f"Extraction failed: {exc}"
+            if msg_id:
+                self.edit_message(chat_id, msg_id, err_text)
+            else:
+                self.send_message(chat_id, err_text)
+            return
+
+        if not result.formats:
+            err_text = "No downloadable video streams found on this page."
+            if result.warnings:
+                err_text += "\n\nNotes:\n- " + "\n- ".join(result.warnings[:3])
+            if msg_id:
+                self.edit_message(chat_id, msg_id, err_text)
+            else:
+                self.send_message(chat_id, err_text)
+            return
+
+        sid = self._cache.put(result)
+        buttons: list[list[dict[str, str]]] = []
+        for idx, fmt in enumerate(result.formats[:6]):
+            buttons.append([{"text": f"Download: {fmt.label()}", "callback_data": f"dl:{sid}:{idx}"}])
+        buttons.append([{"text": "Get Direct / Proxy Link", "callback_data": f"lk:{sid}:0"}])
+
+        summary = (
+            f"{result.title[:120]}\n"
+            f"Platform: {result.platform} | Engine: {result.extractor}\n"
+            f"Found {len(result.formats)} stream(s). Choose an option:"
+        )
+        markup = {"inline_keyboard": buttons}
+        if msg_id:
+            self.edit_message(chat_id, msg_id, summary, reply_markup=markup)
+        else:
+            self.send_message(chat_id, summary, reply_markup=markup)
+
+    def _handle_callback(self, chat_id: int, message_id: int, data: str) -> None:
+        parts = data.split(":")
+        if len(parts) != 3:
+            self.send_message(chat_id, "Invalid action.")
+            return
+        action, sid, idx_str = parts
+        if not idx_str.isdigit():
+            return
+        idx = int(idx_str)
+
+        result = self._cache.get(sid)
+        if not result or idx >= len(result.formats):
+            self.edit_message(chat_id, message_id, "Session expired. Please send the URL again.")
+            return
+
+        fmt: MediaFormat = result.formats[idx]
+        if action == "lk":
+            link = f"{settings.public_base_url}{fmt.proxy_url}" if fmt.proxy_url else fmt.url
+            self.send_message(chat_id, f"Direct/Proxy Link ({fmt.label()}):\n{link}")
+            return
+
+        if action != "dl":
+            return
+
+        self.edit_message(chat_id, message_id, f"Downloading ({fmt.label()})...\n{result.title[:80]}")
+        saved_path: Path | None = None
+        try:
+            saved_path = download_media(
+                source_url=result.source_url,
+                media_url=fmt.url,
+                format_id=fmt.format_id,
+                title=result.title,
+                ext=fmt.ext,
+                protocol=fmt.protocol,
+                headers=fmt.headers,
+                output_dir=settings.download_dir,
+            )
+            size = saved_path.stat().st_size
+            if size <= settings.max_tg_file_bytes:
+                self.edit_message(chat_id, message_id, f"Uploading to Telegram ({size / (1024 * 1024):.1f} MB)...")
+                tg_resp = self.send_media_file(
+                    chat_id,
+                    saved_path,
+                    caption=f"{result.title[:160]}\n{fmt.label()}",
+                    is_audio=fmt.is_audio_only,
+                )
+                if tg_resp.get("ok"):
+                    self.edit_message(chat_id, message_id, f"Sent: {result.title[:100]}")
+                    saved_path.unlink(missing_ok=True)
+                    return
+                raise RuntimeError(tg_resp.get("description", "Telegram upload failed"))
+
+            token = sign_token({"file": saved_path.name}, settings.app_secret)
+            dl_url = f"{settings.public_base_url}/api/files/{token}"
+            mb = size / (1024 * 1024)
+            self.edit_message(
+                chat_id,
+                message_id,
+                f"File is {mb:.1f} MB (exceeds Telegram {settings.max_tg_file_mb} MB bot limit).\n"
+                f"Download directly from web server:\n{dl_url}",
+            )
+        except Exception as exc:
+            if saved_path and saved_path.exists():
+                saved_path.unlink(missing_ok=True)
+            fallback = f"{settings.public_base_url}{fmt.proxy_url}" if fmt.proxy_url else fmt.url
+            self.edit_message(
+                chat_id,
+                message_id,
+                f"Server download/upload failed: {exc}\n\nTry direct/proxy link:\n{fallback}",
+            )
+
+    def run_polling_forever(self, stop_event: threading.Event | None = None) -> None:
+        """Run Telegram long-polling loop (for local dev or VPS without webhook)."""
+        if not self.enabled:
+            logger.warning("TELEGRAM_BOT_TOKEN not set; polling skipped.")
+            return
+
+        self.delete_webhook()
+        offset = 0
+        logger.info("Telegram bot polling started.")
+        while not (stop_event and stop_event.is_set()):
+            try:
+                with httpx.Client(timeout=40.0, proxy=settings.proxy_url) as client:
+                    resp = client.get(
+                        self._api_url("getUpdates"),
+                        params={"offset": offset, "timeout": 25},
+                    )
+                    data = resp.json()
+                if not data.get("ok"):
+                    time.sleep(3)
+                    continue
+                for update in data.get("result", []):
+                    offset = max(offset, update["update_id"] + 1)
+                    self.process_update(update, async_exec=True)
+            except Exception as exc:
+                logger.warning("Telegram polling error: %s", exc)
+                time.sleep(3)
+
+
+bot_service = TelegramBotService()

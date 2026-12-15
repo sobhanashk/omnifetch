@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniFetch — Universal Video Downloader</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div>
+          <h1>OmniFetch</h1>
+          <p class="subtitle">Universal Video &amp; HLS/Embed Downloader</p>
+        </div>
+      </div>
+      <div class="badges" id="engine-badges">
+        <span class="badge">Checking engines...</span>
+      </div>
+    </header>
+
+    <main class="card input-card">
+      <form id="extract-form">
+        <label class="label" for="url-input">Video Page, Embed, or Stream URL</label>
+        <div class="input-row">
+          <input
+            id="url-input"
+            type="url"
+            placeholder="https://x.com/... or https://reddit.com/... or any custom streaming page"
+            required
+            autocomplete="off"
+          />
+          <button type="submit" id="analyze-btn" class="btn-primary">Analyze</button>
+        </div>
+
+        <details class="advanced-box">
+          <summary>Advanced Options (Deep Scan, Headless Sniffer, Referer / Cookie)</summary>
+          <div class="advanced-grid">
+            <label class="check-label">
+              <input type="checkbox" id="deep-toggle" checked />
+              Deep Scan (JS unpack + 3rd-party hosts + recursive iframes + HLS)
+            </label>
+            <label class="check-label">
+              <input type="checkbox" id="browser-toggle" />
+              Force Headless Browser Network Sniffer (Playwright)
+            </label>
+            <div>
+              <label class="small-label" for="referer-input">Custom Referer (optional)</label>
+              <input id="referer-input" type="text" placeholder="https://example.com/" />
+            </div>
+            <div>
+              <label class="small-label" for="cookie-input">Custom Cookie Header (optional)</label>
+              <input id="cookie-input" type="text" placeholder="session=abc; cf_clearance=..." />
+            </div>
+          </div>
+        </details>
+      </form>
+      <div id="status-banner" class="banner hidden"></div>
+    </main>
+
+    <section id="result-section" class="card hidden">
+      <div class="meta-row">
+        <img id="meta-thumb" class="thumb hidden" alt="Thumbnail" />
+        <div class="meta-info">
+          <h2 id="meta-title">Video</h2>
+          <p id="meta-sub" class="meta-sub"></p>
+          <div id="meta-warnings" class="warnings hidden"></div>
+        </div>
+      </div>
+
+      <div id="formats-list" class="formats-list"></div>
+    </section>
+
+    <section id="jobs-section" class="card hidden">
+      <h3>Active &amp; Completed Downloads</h3>
+      <div id="jobs-list" class="jobs-list"></div>
+    </section>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

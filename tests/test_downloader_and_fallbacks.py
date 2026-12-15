@@ -1,0 +1,68 @@
+"""Tests for pure-Python AES-128 HLS decryption and X.com / Reddit fallbacks."""
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from app.downloader import _decrypt_aes128
+from app.extractors import ytdlp_extractor
+from app.extractors.http_client import HttpResponse
+
+
+def test_decrypt_aes128_roundtrip():
+    key = b"0123456789abcdef"
+    iv = b"abcdef9876543210"
+    plaintext = b"TS_SEGMENT_FAKE_PAYLOAD_BYTES"
+    pad_len = 16 - (len(plaintext) % 16)
+    padded = plaintext + bytes([pad_len]) * pad_len
+
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+
+    assert _decrypt_aes128(ciphertext, key, iv) == plaintext
+
+
+def test_fxtwitter_fallback_parses_x_video(monkeypatch):
+    class _FakeFxClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def get(self, url, **kw):
+            return HttpResponse(
+                url=url,
+                status_code=200,
+                content_type="application/json",
+                text='{"tweet":{"text":"Demo X video","author":{"screen_name":"demo"},"media":{"videos":[{"url":"https://video.twimg.com/demo.mp4","width":1280,"height":720,"duration":12.5,"thumbnail_url":"https://pbs.twimg.com/thumb.jpg","variants":[{"url":"https://video.twimg.com/demo.m3u8","content_type":"application/x-mpegURL"}]}]}}}',
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ytdlp_extractor, "SmartHttpClient", _FakeFxClient)
+    res = ytdlp_extractor._fallback_fxtwitter("https://x.com/demo/status/123456789", 10, None)
+    assert res is not None
+    assert res.platform == "x"
+    assert res.uploader == "@demo"
+    assert len(res.formats) == 2
+
+
+def test_reddit_json_fallback_parses_reddit_video(monkeypatch):
+    class _FakeRedditClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def get(self, url, **kw):
+            return HttpResponse(
+                url=url,
+                status_code=200,
+                content_type="application/json",
+                text='[{"data":{"children":[{"data":{"title":"Reddit Clip","author":"tester","thumbnail":"https://b.thumbs.redditmedia.com/x.jpg","secure_media":{"reddit_video":{"fallback_url":"https://v.redd.it/abc/DASH_720.mp4","hls_url":"https://v.redd.it/abc/HLSPlaylist.m3u8","height":720,"width":1280,"duration":15}}}}]}}]',
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ytdlp_extractor, "SmartHttpClient", _FakeRedditClient)
+    res = ytdlp_extractor._fallback_reddit_json("https://www.reddit.com/r/videos/comments/abc/demo/", 10, None)
+    assert res is not None
+    assert res.platform == "reddit"
+    assert len(res.formats) == 2
+    assert any(f.protocol == "hls" and f.has_audio for f in res.formats)

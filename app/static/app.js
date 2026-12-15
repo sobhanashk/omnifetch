@@ -1,0 +1,267 @@
+const form = document.getElementById("extract-form");
+const urlInput = document.getElementById("url-input");
+const deepToggle = document.getElementById("deep-toggle");
+const browserToggle = document.getElementById("browser-toggle");
+const refererInput = document.getElementById("referer-input");
+const cookieInput = document.getElementById("cookie-input");
+const analyzeBtn = document.getElementById("analyze-btn");
+const banner = document.getElementById("status-banner");
+const resultSection = document.getElementById("result-section");
+const metaThumb = document.getElementById("meta-thumb");
+const metaTitle = document.getElementById("meta-title");
+const metaSub = document.getElementById("meta-sub");
+const metaWarnings = document.getElementById("meta-warnings");
+const formatsList = document.getElementById("formats-list");
+const jobsSection = document.getElementById("jobs-section");
+const jobsList = document.getElementById("jobs-list");
+const engineBadges = document.getElementById("engine-badges");
+
+const activeJobs = new Map();
+
+async function loadHealth() {
+  try {
+    const res = await fetch("/health");
+    const data = await res.json();
+    const badges = [
+      { label: "yt-dlp", ok: true },
+      { label: "curl_cffi", ok: data.curl_cffi },
+      { label: "ffmpeg", ok: data.ffmpeg },
+      { label: "Playwright", ok: data.playwright },
+      { label: `TG Bot (${data.telegram_mode})`, ok: data.telegram_enabled },
+    ];
+    engineBadges.innerHTML = badges
+      .map((b) => `<span class="badge ${b.ok ? "ok" : ""}">${b.label}: ${b.ok ? "ON" : "OFF"}</span>`)
+      .join("");
+  } catch {
+    engineBadges.innerHTML = `<span class="badge">Status unavailable</span>`;
+  }
+}
+
+function showBanner(msg, type = "info") {
+  banner.textContent = msg;
+  banner.className = `banner ${type}`;
+}
+
+function hideBanner() {
+  banner.className = "banner hidden";
+}
+
+function formatDuration(sec) {
+  if (!sec || Number.isNaN(sec)) return "";
+  const total = Math.round(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function renderResult(data) {
+  resultSection.classList.remove("hidden");
+  metaTitle.textContent = data.title || "Video";
+  const parts = [
+    `Platform: ${data.platform}`,
+    `Extractor: ${data.extractor}`,
+    data.uploader ? `By: ${data.uploader}` : "",
+    data.duration ? `Duration: ${formatDuration(data.duration)}` : "",
+    `${data.formats.length} stream(s)`,
+  ].filter(Boolean);
+  metaSub.textContent = parts.join(" · ");
+
+  if (data.thumbnail) {
+    metaThumb.src = data.thumbnail;
+    metaThumb.classList.remove("hidden");
+  } else {
+    metaThumb.classList.add("hidden");
+  }
+
+  if (data.warnings && data.warnings.length > 0) {
+    metaWarnings.textContent = "Notes: " + data.warnings.slice(0, 3).join(" | ");
+    metaWarnings.classList.remove("hidden");
+  } else {
+    metaWarnings.classList.add("hidden");
+  }
+
+  formatsList.innerHTML = "";
+  if (!data.formats || data.formats.length === 0) {
+    formatsList.innerHTML = `<div class="format-item">No playable video streams discovered. Try enabling Force Headless Browser Sniffer or providing Referer/Cookies.</div>`;
+    return;
+  }
+
+  data.formats.forEach((fmt) => {
+    const row = document.createElement("div");
+    row.className = "format-item";
+
+    const meta = document.createElement("div");
+    meta.className = "format-meta";
+    const titleEl = document.createElement("span");
+    titleEl.className = "format-title";
+    titleEl.textContent = fmt.label || fmt.quality;
+    const noteEl = document.createElement("span");
+    noteEl.className = "format-note";
+    noteEl.textContent = [fmt.source_engine, fmt.note, fmt.vcodec].filter(Boolean).join(" · ");
+    meta.append(titleEl, noteEl);
+
+    const actions = document.createElement("div");
+    actions.className = "format-actions";
+
+    const dlBtn = document.createElement("button");
+    dlBtn.type = "button";
+    dlBtn.className = "btn-primary";
+    dlBtn.textContent = "Download MP4";
+    dlBtn.onclick = () => startDownload(data, fmt);
+    actions.appendChild(dlBtn);
+
+    if (fmt.proxy_url && fmt.protocol === "http") {
+      const proxyLink = document.createElement("a");
+      proxyLink.className = "btn-link btn-secondary";
+      proxyLink.href = `${fmt.proxy_url}&dl=1`;
+      proxyLink.textContent = "Proxy Stream";
+      actions.appendChild(proxyLink);
+    }
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn-secondary";
+    copyBtn.textContent = "Copy URL";
+    copyBtn.onclick = async () => {
+      await navigator.clipboard.writeText(fmt.url);
+      copyBtn.textContent = "Copied!";
+      setTimeout(() => (copyBtn.textContent = "Copy URL"), 1400);
+    };
+    actions.appendChild(copyBtn);
+
+    row.append(meta, actions);
+    formatsList.appendChild(row);
+  });
+}
+
+async function startDownload(extractData, fmt) {
+  const res = await fetch("/api/download", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      source_url: extractData.source_url,
+      media_url: fmt.url,
+      format_id: fmt.format_id,
+      title: extractData.title,
+      ext: fmt.ext,
+      protocol: fmt.protocol,
+      headers: fmt.headers || {},
+    }),
+  });
+  const job = await res.json();
+  if (!res.ok) {
+    showBanner(job.error || "Failed to queue download", "error");
+    return;
+  }
+  activeJobs.set(job.job_id, job);
+  renderJobs();
+  pollJob(job.job_id);
+}
+
+function pollJob(jobId) {
+  const timer = setInterval(async () => {
+    try {
+      const res = await fetch(`/api/jobs/${jobId}`);
+      if (!res.ok) {
+        clearInterval(timer);
+        return;
+      }
+      const job = await res.json();
+      activeJobs.set(jobId, job);
+      renderJobs();
+      if (job.status === "done" || job.status === "error") {
+        clearInterval(timer);
+      }
+    } catch {
+      clearInterval(timer);
+    }
+  }, 1000);
+}
+
+function renderJobs() {
+  if (activeJobs.size === 0) {
+    jobsSection.classList.add("hidden");
+    return;
+  }
+  jobsSection.classList.remove("hidden");
+  jobsList.innerHTML = "";
+  Array.from(activeJobs.values())
+    .reverse()
+    .forEach((job) => {
+      const item = document.createElement("div");
+      item.className = "job-item";
+
+      const info = document.createElement("div");
+      info.style.flex = "1";
+      const sizeMb = job.file_size ? ` (${(job.file_size / (1024 * 1024)).toFixed(1)} MB)` : "";
+      const statusText =
+        job.status === "error"
+          ? `Error: ${job.error}`
+          : `${job.status.toUpperCase()} — ${job.progress || 0}%${sizeMb}`;
+
+      info.innerHTML = `
+        <div class="format-title">${escapeHtml(job.title)}</div>
+        <div class="format-note">${escapeHtml(statusText)}</div>
+        <div class="progress-wrap"><div class="progress-bar" style="width:${job.progress || 0}%"></div></div>
+      `;
+
+      const right = document.createElement("div");
+      if (job.status === "done" && job.download_token) {
+        const a = document.createElement("a");
+        a.className = "btn-link btn-success";
+        a.href = `/api/files/${job.download_token}`;
+        a.textContent = "Save File";
+        right.appendChild(a);
+      }
+      item.append(info, right);
+      jobsList.appendChild(item);
+    });
+}
+
+function escapeHtml(text) {
+  const div = document.createElement("div");
+  div.textContent = text || "";
+  return div.innerHTML;
+}
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  hideBanner();
+  const url = urlInput.value.trim();
+  if (!url) return;
+
+  const headers = {};
+  if (refererInput.value.trim()) headers.Referer = refererInput.value.trim();
+  if (cookieInput.value.trim()) headers.Cookie = cookieInput.value.trim();
+
+  analyzeBtn.disabled = true;
+  analyzeBtn.textContent = "Scanning...";
+  showBanner("Running multi-engine extraction (yt-dlp + deep HTML/JS/iframe + HLS)...", "info");
+
+  try {
+    const res = await fetch("/api/extract", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url,
+        deep: deepToggle.checked,
+        use_browser: browserToggle.checked ? true : null,
+        headers,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showBanner(data.error || "Extraction failed", "error");
+      return;
+    }
+    hideBanner();
+    renderResult(data);
+  } catch (err) {
+    showBanner(`Network error: ${err.message}`, "error");
+  } finally {
+    analyzeBtn.disabled = false;
+    analyzeBtn.textContent = "Analyze";
+  }
+});
+
+loadHealth();
