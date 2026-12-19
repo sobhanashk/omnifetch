@@ -178,7 +178,9 @@ def create_app() -> Flask:
                 resp_headers[h.title()] = upstream.headers[h]
         if request.args.get("dl") == "1":
             ext = sanitize_filename(str(data.get("ext") or "mp4"), fallback="mp4", max_len=10)
-            resp_headers["Content-Disposition"] = f'attachment; filename="video.{ext}"'
+            name = sanitize_filename(str(data.get("title") or "video"), fallback="video", max_len=80)
+            ascii_name = name.encode("ascii", "ignore").decode("ascii").strip(" ._") or "video"
+            resp_headers["Content-Disposition"] = f'attachment; filename="{ascii_name}.{ext}"'
 
         return Response(
             stream_with_context(_generate()),

@@ -11,7 +11,7 @@ from app.extractors.deep_extractor import extract_deep
 from app.extractors.http_client import SmartHttpClient
 from app.extractors.ytdlp_extractor import extract_with_ytdlp
 from app.models import ExtractResult, MediaFormat
-from app.security import sign_token, validate_public_url
+from app.security import sanitize_filename, sign_token, validate_public_url
 
 
 _KNOWN_PLATFORM_DOMAINS = (
@@ -60,9 +60,10 @@ def _probe_missing_sizes(formats: list[MediaFormat]) -> None:
         list(pool.map(_probe_one, targets))
 
 
-def _attach_proxy_urls(formats: list[MediaFormat]) -> None:
+def _attach_proxy_urls(formats: list[MediaFormat], title: str = "video") -> None:
     """Attach signed /api/proxy URLs for direct playback/download bypassing Referer checks."""
     _probe_missing_sizes(formats)
+    safe_title = sanitize_filename(title, fallback="video", max_len=80)
     for fmt in formats:
         if fmt.protocol == "ytdlp":
             continue
@@ -71,6 +72,7 @@ def _attach_proxy_urls(formats: list[MediaFormat]) -> None:
                 "url": fmt.url,
                 "headers": fmt.headers,
                 "ext": fmt.ext,
+                "title": safe_title,
             },
             settings.app_secret,
         )
@@ -109,7 +111,7 @@ def extract_media(
     # If yt-dlp used a dedicated (non-generic) extractor and found formats, return immediately unless deep forced on unknown site.
     is_dedicated_ytdlp = bool(yt_result and yt_result.formats and yt_key.lower() != "generic")
     if is_dedicated_ytdlp and (known or not deep):
-        _attach_proxy_urls(yt_result.formats)
+        _attach_proxy_urls(yt_result.formats, yt_result.title)
         return yt_result
 
     # Stage 2: Deep extractor (JS unpacker + 3rd-party host resolvers + recursive iframes + HLS/DASH expansion).
@@ -127,7 +129,7 @@ def extract_media(
     # Merge yt-dlp + deep_result formats cleanly.
     merged = _merge_results(cleaned_url, yt_result, deep_result, engines_tried, warnings)
     if merged.formats:
-        _attach_proxy_urls(merged.formats)
+        _attach_proxy_urls(merged.formats, merged.title)
         return merged
 
     # Stage 3: Optional Playwright headless browser network sniffer.
@@ -146,7 +148,7 @@ def extract_media(
         if pw_result and pw_result.formats:
             pw_result.engines_tried = engines_tried
             pw_result.warnings.extend(warnings)
-            _attach_proxy_urls(pw_result.formats)
+            _attach_proxy_urls(pw_result.formats, pw_result.title)
             return pw_result
 
     return merged

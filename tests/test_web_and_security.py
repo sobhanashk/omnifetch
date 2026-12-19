@@ -152,3 +152,44 @@ def test_telegram_session_cache_persists_across_workers(tmp_path):
     assert loaded is not None
     assert loaded.title == "Cross Worker"
     assert loaded.formats[0].url == "https://cdn.example/v.mp4"
+
+
+def test_proxy_download_uses_video_title_filename(monkeypatch):
+    from app.extractors.pipeline import _attach_proxy_urls
+
+    fmt = MediaFormat(format_id="1", url="https://cdn.example/raw.mp4", ext="mp4")
+    monkeypatch.setattr("app.extractors.pipeline._probe_missing_sizes", lambda *a: None)
+    _attach_proxy_urls([fmt], title="My Cool Video!")
+    assert fmt.proxy_url is not None
+
+    class _FakeUpstream:
+        status_code = 200
+        headers = {"content-type": "video/mp4", "content-length": "4"}
+
+        def iter_bytes(self, chunk_size=65536):
+            yield b"DATA"
+
+    class _FakeStreamCtx:
+        def __enter__(self):
+            return _FakeUpstream()
+
+        def __exit__(self, *args):
+            pass
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def stream(self, *a, **kw):
+            return _FakeStreamCtx()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("app.web.httpx.Client", _FakeClient)
+    monkeypatch.setattr("app.web.validate_public_url", lambda u: (True, ""))
+    app = create_app()
+    client = app.test_client()
+    resp = client.get(f"{fmt.proxy_url}&dl=1")
+    assert resp.status_code == 200
+    assert resp.headers.get("Content-Disposition") == 'attachment; filename="My Cool Video.mp4"'
