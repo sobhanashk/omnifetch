@@ -66,3 +66,39 @@ def test_reddit_json_fallback_parses_reddit_video(monkeypatch):
     assert res.platform == "reddit"
     assert len(res.formats) == 2
     assert any(f.protocol == "hls" and f.has_audio for f in res.formats)
+
+
+def test_parallel_range_download_reassembles_exact_bytes(tmp_path, monkeypatch):
+    from app import downloader
+
+    payload = bytes((i % 251 for i in range(15000)))
+
+    class _FakeResp:
+        def __init__(self, start: int, end: int):
+            self.status_code = 206
+            self.data = payload[start : end + 1]
+
+        def iter_content(self, chunk_size=1024):
+            for i in range(0, len(self.data), chunk_size):
+                yield self.data[i : i + chunk_size]
+
+    class _FakeCurl:
+        @staticmethod
+        def get(url, headers=None, **kw):
+            rng = headers["Range"].removeprefix("bytes=")
+            s, e = rng.split("-", 1)
+            return _FakeResp(int(s), int(e))
+
+    monkeypatch.setattr(downloader, "curl_requests", _FakeCurl)
+    out = tmp_path / "video.mp4"
+    progress_calls = []
+    downloader._download_http_parallel(
+        "https://cdn.example/video.mp4",
+        out,
+        {},
+        len(payload),
+        workers=6,
+        progress_cb=lambda pct, dl, tot, spd: progress_calls.append(pct),
+    )
+    assert out.read_bytes() == payload
+    assert progress_calls[-1] == 100.0

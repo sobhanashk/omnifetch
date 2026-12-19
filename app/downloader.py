@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
@@ -48,12 +49,137 @@ def _build_req_headers(headers: dict[str, str] | None) -> dict[str, str]:
     return merged
 
 
+def _probe_range_support(media_url: str, headers: dict[str, str]) -> int | None:
+    """Return total byte size if server supports Range requests, else None."""
+    probe_headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
+    probe_headers["Range"] = "bytes=0-0"
+    try:
+        if curl_requests is not None:
+            kwargs: dict[str, Any] = {
+                "headers": probe_headers,
+                "timeout": 12,
+                "allow_redirects": True,
+                "impersonate": "chrome",
+            }
+            if settings.proxy_url:
+                kwargs["proxies"] = {"http": settings.proxy_url, "https": settings.proxy_url}
+            resp = curl_requests.get(media_url, **kwargs)
+            status = resp.status_code
+            cr = resp.headers.get("content-range", "")
+        else:
+            with httpx.Client(timeout=12, follow_redirects=True, proxy=settings.proxy_url) as client:
+                resp = client.get(media_url, headers={**headers, "Range": "bytes=0-0"})
+                status = resp.status_code
+                cr = resp.headers.get("content-range", "")
+
+        if status == 206 and "/" in cr:
+            tail = cr.rsplit("/", 1)[-1].strip()
+            if tail.isdigit():
+                return int(tail)
+    except Exception:
+        pass
+    return None
+
+
+def _download_http_parallel(
+    media_url: str,
+    out_path: Path,
+    headers: dict[str, str],
+    total_size: int,
+    workers: int = 6,
+    progress_cb: ProgressCallback | None = None,
+) -> Path:
+    """Download file using parallel HTTP Range requests into pre-allocated file."""
+    part_size = (total_size + workers - 1) // workers
+    ranges: list[tuple[int, int]] = []
+    for i in range(workers):
+        start = i * part_size
+        if start >= total_size:
+            break
+        end = min(total_size - 1, start + part_size - 1)
+        ranges.append((start, end))
+
+    # Pre-allocate output file size on disk.
+    with open(out_path, "wb") as fh:
+        fh.seek(total_size - 1)
+        fh.write(b"\0")
+
+    write_lock = threading.Lock()
+    downloaded_counter = [0]
+
+    def _fetch_range(byte_range: tuple[int, int]) -> None:
+        start, end = byte_range
+        pos = start
+        req_headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
+        req_headers["Range"] = f"bytes={start}-{end}"
+
+        if curl_requests is not None:
+            kwargs: dict[str, Any] = {
+                "headers": req_headers,
+                "timeout": 90,
+                "allow_redirects": True,
+                "stream": True,
+                "impersonate": "chrome",
+            }
+            if settings.proxy_url:
+                kwargs["proxies"] = {"http": settings.proxy_url, "https": settings.proxy_url}
+            resp = curl_requests.get(media_url, **kwargs)
+            if resp.status_code not in {200, 206}:
+                raise RuntimeError(f"Range HTTP {resp.status_code}")
+            chunk_iter = resp.iter_content(chunk_size=262144)
+            with open(out_path, "r+b") as fh:
+                for chunk in chunk_iter:
+                    if not chunk:
+                        continue
+                    with write_lock:
+                        fh.seek(pos)
+                        fh.write(chunk)
+                        pos += len(chunk)
+                        downloaded_counter[0] += len(chunk)
+                        cur = downloaded_counter[0]
+                    if progress_cb:
+                        progress_cb(min(cur * 100.0 / total_size, 99.0), cur, total_size, None)
+            return
+
+        with httpx.Client(timeout=90, follow_redirects=True, proxy=settings.proxy_url) as client:
+            with client.stream("GET", media_url, headers={**headers, "Range": f"bytes={start}-{end}"}) as resp:
+                if resp.status_code not in {200, 206}:
+                    raise RuntimeError(f"Range HTTP {resp.status_code}")
+                with open(out_path, "r+b") as fh:
+                    for chunk in resp.iter_bytes(chunk_size=262144):
+                        if not chunk:
+                            continue
+                        with write_lock:
+                            fh.seek(pos)
+                            fh.write(chunk)
+                            pos += len(chunk)
+                            downloaded_counter[0] += len(chunk)
+                            cur = downloaded_counter[0]
+                        if progress_cb:
+                            progress_cb(min(cur * 100.0 / total_size, 99.0), cur, total_size, None)
+
+    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+        list(pool.map(_fetch_range, ranges))
+
+    if progress_cb:
+        size = out_path.stat().st_size
+        progress_cb(100.0, size, size, None)
+    return out_path
+
+
 def _download_http_stream(
     media_url: str,
     out_path: Path,
     headers: dict[str, str],
     progress_cb: ProgressCallback | None = None,
 ) -> Path:
+    total_size = _probe_range_support(media_url, headers)
+    if total_size and total_size >= 1024 * 1024:
+        try:
+            return _download_http_parallel(media_url, out_path, headers, total_size, workers=6, progress_cb=progress_cb)
+        except Exception:
+            out_path.unlink(missing_ok=True)
+
     if curl_requests is not None:
         try:
             curl_headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
@@ -259,7 +385,7 @@ def _download_hls_pure_python(
     results: dict[int, bytes] = {}
     downloaded_bytes = 0
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         for idx, data in pool.map(_fetch_seg, tasks):
             results[idx] = data
             downloaded_bytes += len(data)
@@ -309,6 +435,7 @@ def _download_with_ytdlp(
         "outtmpl": f"{out_stem_path}.%(ext)s",
         "merge_output_format": "mp4",
         "http_headers": headers,
+        "concurrent_fragment_downloads": 6,
         "progress_hooks": [_hook],
     }
     if settings.ffmpeg_path:
