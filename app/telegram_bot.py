@@ -89,6 +89,15 @@ class _SessionCache:
             (self._dir / f"{sid}.json").write_text(json.dumps(payload), encoding="utf-8")
         return sid
 
+    def mark_update_seen(self, update_id: int) -> bool:
+        """Return True if update_id is new; False if already processed."""
+        marker = self._dir / f"upd_{update_id}.seen"
+        with self._lock:
+            if marker.exists():
+                return False
+            marker.write_text("1", encoding="utf-8")
+            return True
+
     def get(self, sid: str) -> ExtractResult | None:
         if not re.fullmatch(r"[0-9a-f]{10}", sid):
             return None
@@ -118,6 +127,27 @@ class _SessionCache:
                 warnings=raw.get("warnings", []),
                 engines_tried=raw.get("engines_tried", []),
             )
+
+
+class _ProgressReader:
+    """File wrapper reporting upload bytes read by httpx."""
+
+    def __init__(self, fh: Any, total: int, callback: Any) -> None:
+        self._fh = fh
+        self._total = total
+        self._sent = 0
+        self._callback = callback
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._fh.read(size)
+        if chunk and self._callback:
+            self._sent += len(chunk)
+            pct = (self._sent * 100.0 / self._total) if self._total else 0.0
+            self._callback(min(pct, 99.0), self._sent, self._total)
+        return chunk
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fh, name)
 
 
 class TelegramBotService:
@@ -183,7 +213,14 @@ class TelegramBotService:
     def answer_callback(self, callback_query_id: str, text: str = "") -> None:
         self._call("answerCallbackQuery", {"callback_query_id": callback_query_id, "text": text})
 
-    def send_media_file(self, chat_id: int, file_path: Path, caption: str, is_audio: bool = False) -> dict[str, Any]:
+    def send_media_file(
+        self,
+        chat_id: int,
+        file_path: Path,
+        caption: str,
+        is_audio: bool = False,
+        progress_cb: Any = None,
+    ) -> dict[str, Any]:
         suffix = file_path.suffix.lower()
         if is_audio:
             method, field = "sendAudio", "audio"
@@ -192,9 +229,11 @@ class TelegramBotService:
         else:
             method, field = "sendDocument", "document"
 
-        with httpx.Client(timeout=180.0, proxy=settings.proxy_url) as client:
+        total_size = file_path.stat().st_size
+        with httpx.Client(timeout=300.0, proxy=settings.proxy_url) as client:
             with open(file_path, "rb") as fh:
-                files = {field: (file_path.name, fh)}
+                reader: Any = _ProgressReader(fh, total_size, progress_cb) if progress_cb else fh
+                files = {field: (file_path.name, reader)}
                 data = {"chat_id": str(chat_id), "caption": caption[:1024]}
                 if method == "sendVideo":
                     data["supports_streaming"] = "true"
@@ -216,6 +255,10 @@ class TelegramBotService:
 
     def process_update(self, update: dict[str, Any], async_exec: bool = True) -> None:
         """Process a single Telegram Update object."""
+        update_id = update.get("update_id")
+        if isinstance(update_id, int) and not self._cache.mark_update_seen(update_id):
+            return
+
         if "message" in update:
             msg = update["message"]
             chat_id = msg.get("chat", {}).get("id")
@@ -327,16 +370,13 @@ class TelegramBotService:
             return
 
         choices = self._pick_distinct_formats(result.formats)
-        if len(choices) == 1:
-            if msg_id:
-                self._download_and_deliver(chat_id, msg_id, result, choices[0])
-            else:
-                sent = self.send_message(chat_id, f"Downloading ({choices[0].label()})...")
-                self._download_and_deliver(chat_id, sent.get("result", {}).get("message_id", 0), result, choices[0])
-            return
-
         result.formats = choices
         sid = self._cache.put(result)
+
+        if len(choices) == 1:
+            self._ask_delivery_mode(chat_id, msg_id or 0, sid, 0, result, choices[0])
+            return
+
         buttons: list[list[dict[str, str]]] = []
         for idx, fmt in enumerate(choices[:8]):
             buttons.append([{"text": fmt.label(), "callback_data": f"dl:{sid}:{idx}"}])
@@ -351,6 +391,35 @@ class TelegramBotService:
             self.edit_message(chat_id, msg_id, summary, reply_markup=markup)
         else:
             self.send_message(chat_id, summary, reply_markup=markup)
+
+    def _ask_delivery_mode(
+        self,
+        chat_id: int,
+        message_id: int,
+        sid: str,
+        idx: int,
+        result: ExtractResult,
+        fmt: MediaFormat,
+    ) -> None:
+        if fmt.filesize and fmt.filesize > settings.max_tg_file_bytes:
+            self._deliver_link(chat_id, message_id, result, fmt)
+            return
+
+        markup = {
+            "inline_keyboard": [
+                [{"text": f"Send as File (<={settings.max_tg_file_mb}MB)", "callback_data": f"sf:{sid}:{idx}"}],
+                [{"text": "Get 2h Download Link", "callback_data": f"lk:{sid}:{idx}"}],
+            ]
+        }
+        text = (
+            f"{result.title[:120]}\n"
+            f"Selected: {fmt.label()}\n"
+            f"How do you want to receive it?"
+        )
+        if message_id:
+            self.edit_message(chat_id, message_id, text, reply_markup=markup)
+        else:
+            self.send_message(chat_id, text, reply_markup=markup)
 
     @staticmethod
     def _pick_distinct_formats(formats: list[MediaFormat]) -> list[MediaFormat]:
@@ -381,21 +450,67 @@ class TelegramBotService:
             return
 
         fmt: MediaFormat = result.formats[idx]
+        if action == "dl":
+            self._ask_delivery_mode(chat_id, message_id, sid, idx, result, fmt)
+            return
+
         if action == "lk":
-            link = f"{settings.public_base_url}{fmt.proxy_url}" if fmt.proxy_url else fmt.url
-            ttl_hours = max(1, round(settings.file_ttl_seconds / 3600))
-            self.send_message(chat_id, f"Direct/Proxy Link ({fmt.label()}, expires in {ttl_hours}h):\n{link}")
+            self._deliver_link(chat_id, message_id, result, fmt)
             return
 
-        if action != "dl":
+        if action == "sf":
+            self._download_and_deliver(chat_id, message_id, result, fmt)
             return
 
-        self._download_and_deliver(chat_id, message_id, result, fmt)
-
-    def _download_and_deliver(self, chat_id: int, message_id: int, result: ExtractResult, fmt: MediaFormat) -> None:
+    def _deliver_link(self, chat_id: int, message_id: int, result: ExtractResult, fmt: MediaFormat) -> None:
         ttl_hours = max(1, round(settings.file_ttl_seconds / 3600))
+        if fmt.protocol == "http" and fmt.proxy_url:
+            link = f"{settings.public_base_url}{fmt.proxy_url}&dl=1"
+            text = (
+                f"{result.title[:120]}\n"
+                f"Quality: {fmt.label()}\n"
+                f"Download link (expires in {ttl_hours} hours):\n{link}"
+            )
+            if message_id:
+                self.edit_message(chat_id, message_id, text)
+            else:
+                self.send_message(chat_id, text)
+            return
+
+        # HLS / DASH / yt-dlp merge -> download to server and give 2h file link
+        self._download_and_deliver(chat_id, message_id, result, fmt, force_link=True)
+
+    def _download_and_deliver(
+        self,
+        chat_id: int,
+        message_id: int,
+        result: ExtractResult,
+        fmt: MediaFormat,
+        force_link: bool = False,
+    ) -> None:
+        ttl_hours = max(1, round(settings.file_ttl_seconds / 3600))
+        last_update = [0.0]
+
+        def _throttled_edit(stage: str, pct: float, done: int, total: int | None) -> None:
+            if not message_id:
+                return
+            now = time.time()
+            if now - last_update[0] < 3.0 and pct < 99.0:
+                return
+            last_update[0] = now
+            done_mb = done / (1024 * 1024)
+            if total:
+                tot_mb = total / (1024 * 1024)
+                msg = f"{stage}: {pct:.0f}% ({done_mb:.1f} / {tot_mb:.1f} MB)\n{result.title[:80]}"
+            else:
+                msg = f"{stage}: {done_mb:.1f} MB\n{result.title[:80]}"
+            try:
+                self.edit_message(chat_id, message_id, msg)
+            except Exception:
+                pass
+
         if message_id:
-            self.edit_message(chat_id, message_id, f"Downloading ({fmt.label()})...\n{result.title[:80]}")
+            self.edit_message(chat_id, message_id, f"Downloading ({fmt.label()}): 0%\n{result.title[:80]}")
         saved_path: Path | None = None
         try:
             saved_path = download_media(
@@ -407,16 +522,23 @@ class TelegramBotService:
                 protocol=fmt.protocol,
                 headers=fmt.headers,
                 output_dir=settings.download_dir,
+                progress_cb=lambda pct, dl, tot, _spd: _throttled_edit("Downloading", pct, dl, tot),
             )
             size = saved_path.stat().st_size
-            if size <= settings.max_tg_file_bytes:
+            if not force_link and size <= settings.max_tg_file_bytes:
+                last_update[0] = 0.0
                 if message_id:
-                    self.edit_message(chat_id, message_id, f"Uploading to Telegram ({size / (1024 * 1024):.1f} MB)...")
+                    self.edit_message(
+                        chat_id,
+                        message_id,
+                        f"Uploading to Telegram: 0% ({size / (1024 * 1024):.1f} MB)\n{result.title[:80]}",
+                    )
                 tg_resp = self.send_media_file(
                     chat_id,
                     saved_path,
                     caption=f"{result.title[:160]}\n{fmt.label()}",
                     is_audio=fmt.is_audio_only,
+                    progress_cb=lambda pct, sent, tot: _throttled_edit("Uploading to Telegram", pct, sent, tot),
                 )
                 if tg_resp.get("ok"):
                     if message_id:
@@ -428,8 +550,9 @@ class TelegramBotService:
             token = sign_token({"file": saved_path.name}, settings.app_secret)
             dl_url = f"{settings.public_base_url}/api/files/{token}"
             mb = size / (1024 * 1024)
+            limit_note = "" if force_link else f" (exceeds Telegram {settings.max_tg_file_mb} MB bot limit)"
             text = (
-                f"File is {mb:.1f} MB (exceeds Telegram {settings.max_tg_file_mb} MB bot limit).\n"
+                f"Ready: {mb:.1f} MB{limit_note}.\n"
                 f"Download link (expires in {ttl_hours} hours):\n{dl_url}"
             )
             if message_id:
@@ -439,7 +562,7 @@ class TelegramBotService:
         except Exception as exc:
             if saved_path and saved_path.exists():
                 saved_path.unlink(missing_ok=True)
-            fallback = f"{settings.public_base_url}{fmt.proxy_url}" if fmt.proxy_url else fmt.url
+            fallback = f"{settings.public_base_url}{fmt.proxy_url}&dl=1" if fmt.proxy_url else fmt.url
             err_text = f"Server download/upload failed: {exc}\n\nTry link (expires in {ttl_hours}h):\n{fallback}"
             if message_id:
                 self.edit_message(chat_id, message_id, err_text)

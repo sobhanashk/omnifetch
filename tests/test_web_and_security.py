@@ -109,7 +109,7 @@ def test_telegram_asks_quality_when_multiple_and_auto_downloads_when_single(monk
 
     monkeypatch.setattr(bot, "send_message", lambda cid, txt, **kw: sent_messages.append((txt, kw)) or {"ok": True, "result": {"message_id": 10}})
     monkeypatch.setattr(bot, "edit_message", lambda cid, mid, txt, **kw: edited_messages.append((txt, kw)) or {"ok": True})
-    monkeypatch.setattr(bot, "_download_and_deliver", lambda cid, mid, res, fmt: downloaded.append(fmt.format_id))
+    monkeypatch.setattr(bot, "_download_and_deliver", lambda cid, mid, res, fmt, **kw: downloaded.append(fmt.format_id))
 
     multi = ExtractResult(
         source_url="https://example.com/v1",
@@ -132,7 +132,8 @@ def test_telegram_asks_quality_when_multiple_and_auto_downloads_when_single(monk
     )
     monkeypatch.setattr("app.telegram_bot.extract_media", lambda *a, **kw: single)
     bot._handle_message(100, "https://example.com/v2")
-    assert downloaded == ["only"]
+    assert "How do you want to receive it?" in edited_messages[-1][0]
+    assert len(edited_messages[-1][1]["reply_markup"]["inline_keyboard"]) == 2
 
 
 def test_telegram_session_cache_persists_across_workers(tmp_path):

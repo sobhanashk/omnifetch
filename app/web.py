@@ -193,9 +193,8 @@ def create_app() -> Flask:
         update = request.get_json(silent=True)
         if not isinstance(update, dict):
             return jsonify({"error": "Invalid update payload"}), 400
-        # Run message updates synchronously in webhook mode so Passenger does not kill background threads.
-        is_callback = "callback_query" in update
-        bot_service.process_update(update, async_exec=is_callback)
+        # Run webhook updates synchronously so cPanel Passenger does not suspend background threads.
+        bot_service.process_update(update, async_exec=False)
         return jsonify({"ok": True})
 
     @app.get("/telegram/setup-webhook/<secret>")

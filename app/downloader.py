@@ -72,7 +72,7 @@ def _download_http_stream(
                 total = int(total_raw) if total_raw and str(total_raw).isdigit() else None
                 downloaded = 0
                 with open(out_path, "wb") as fh:
-                    for chunk in resp.iter_content(chunk_size=65536):
+                    for chunk in resp.iter_content(chunk_size=262144):
                         if not chunk:
                             continue
                         fh.write(chunk)
@@ -94,7 +94,7 @@ def _download_http_stream(
             total = int(total_raw) if total_raw and total_raw.isdigit() else None
             downloaded = 0
             with open(out_path, "wb") as fh:
-                for chunk in resp.iter_bytes(chunk_size=65536):
+                for chunk in resp.iter_bytes(chunk_size=262144):
                     if not chunk:
                         continue
                     fh.write(chunk)
