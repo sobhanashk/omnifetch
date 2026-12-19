@@ -133,3 +133,21 @@ def test_telegram_asks_quality_when_multiple_and_auto_downloads_when_single(monk
     monkeypatch.setattr("app.telegram_bot.extract_media", lambda *a, **kw: single)
     bot._handle_message(100, "https://example.com/v2")
     assert downloaded == ["only"]
+
+
+def test_telegram_session_cache_persists_across_workers(tmp_path):
+    from app.telegram_bot import _SessionCache
+
+    cache_a = _SessionCache(ttl_seconds=60, cache_dir=tmp_path)
+    cache_b = _SessionCache(ttl_seconds=60, cache_dir=tmp_path)
+
+    res = ExtractResult(
+        source_url="https://example.com/v",
+        title="Cross Worker",
+        formats=[MediaFormat(format_id="f1", url="https://cdn.example/v.mp4", height=720, ext="mp4")],
+    )
+    sid = cache_a.put(res)
+    loaded = cache_b.get(sid)
+    assert loaded is not None
+    assert loaded.title == "Cross Worker"
+    assert loaded.formats[0].url == "https://cdn.example/v.mp4"

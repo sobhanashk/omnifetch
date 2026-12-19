@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -26,33 +27,97 @@ _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 
 class _SessionCache:
-    """Thread-safe TTL cache mapping short IDs to ExtractResult for callback buttons."""
+    """File-backed TTL cache so multi-worker cPanel Passenger processes share sessions."""
 
-    def __init__(self, ttl_seconds: int = 1800) -> None:
+    def __init__(self, ttl_seconds: int = 1800, cache_dir: Path | None = None) -> None:
         self._ttl = ttl_seconds
-        self._data: dict[str, tuple[float, ExtractResult]] = {}
+        self._dir = cache_dir or (settings.download_dir / ".tg_sessions")
+        self._dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+
+    def _cleanup_expired(self, now: float) -> None:
+        try:
+            for item in self._dir.glob("*.json"):
+                if now - item.stat().st_mtime > self._ttl:
+                    item.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def put(self, result: ExtractResult) -> str:
         sid = uuid.uuid4().hex[:10]
         now = time.time()
+        payload = {
+            "ts": now,
+            "result": {
+                "source_url": result.source_url,
+                "title": result.title,
+                "platform": result.platform,
+                "extractor": result.extractor,
+                "thumbnail": result.thumbnail,
+                "duration": result.duration,
+                "uploader": result.uploader,
+                "warnings": result.warnings,
+                "engines_tried": result.engines_tried,
+                "formats": [
+                    {
+                        "format_id": f.format_id,
+                        "url": f.url,
+                        "ext": f.ext,
+                        "quality": f.quality,
+                        "width": f.width,
+                        "height": f.height,
+                        "fps": f.fps,
+                        "tbr": f.tbr,
+                        "filesize": f.filesize,
+                        "vcodec": f.vcodec,
+                        "acodec": f.acodec,
+                        "protocol": f.protocol,
+                        "is_audio_only": f.is_audio_only,
+                        "is_video_only": f.is_video_only,
+                        "has_audio": f.has_audio,
+                        "source_engine": f.source_engine,
+                        "headers": f.headers,
+                        "proxy_url": f.proxy_url,
+                        "note": f.note,
+                    }
+                    for f in result.formats
+                ],
+            },
+        }
         with self._lock:
-            expired = [k for k, (ts, _) in self._data.items() if now - ts > self._ttl]
-            for k in expired:
-                self._data.pop(k, None)
-            self._data[sid] = (now, result)
+            self._cleanup_expired(now)
+            (self._dir / f"{sid}.json").write_text(json.dumps(payload), encoding="utf-8")
         return sid
 
     def get(self, sid: str) -> ExtractResult | None:
+        if not re.fullmatch(r"[0-9a-f]{10}", sid):
+            return None
+        path = self._dir / f"{sid}.json"
         with self._lock:
-            entry = self._data.get(sid)
-            if not entry:
+            if not path.is_file():
                 return None
-            ts, res = entry
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+            ts = float(payload.get("ts") or 0)
             if time.time() - ts > self._ttl:
-                self._data.pop(sid, None)
+                path.unlink(missing_ok=True)
                 return None
-            return res
+            raw = payload.get("result") or {}
+            formats = [MediaFormat(**f) for f in raw.get("formats", [])]
+            return ExtractResult(
+                source_url=raw.get("source_url", ""),
+                title=raw.get("title", "Video"),
+                platform=raw.get("platform", "web"),
+                extractor=raw.get("extractor", "pipeline"),
+                thumbnail=raw.get("thumbnail"),
+                duration=raw.get("duration"),
+                uploader=raw.get("uploader"),
+                formats=formats,
+                warnings=raw.get("warnings", []),
+                engines_tried=raw.get("engines_tried", []),
+            )
 
 
 class TelegramBotService:
