@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 from app.config import settings
 from app.extractors.browser_extractor import extract_with_browser, is_playwright_available
 from app.extractors.deep_extractor import extract_deep
+from app.extractors.http_client import SmartHttpClient
 from app.extractors.ytdlp_extractor import extract_with_ytdlp
 from app.models import ExtractResult, MediaFormat
 from app.security import sign_token, validate_public_url
@@ -37,8 +39,30 @@ def _is_known_platform(url: str) -> bool:
     return any(host == d or host.endswith(f".{d}") for d in _KNOWN_PLATFORM_DOMAINS)
 
 
+def _probe_missing_sizes(formats: list[MediaFormat]) -> None:
+    """Quickly probe Content-Length for top HTTP formats missing filesize."""
+    targets = [f for f in formats if f.protocol == "http" and not f.filesize][:6]
+    if not targets:
+        return
+
+    def _probe_one(fmt: MediaFormat) -> None:
+        client = SmartHttpClient(timeout=4, proxy_url=settings.proxy_url)
+        try:
+            info = client.probe_media(fmt.url, referer=fmt.headers.get("Referer"), headers=fmt.headers)
+            if info.get("ok") and isinstance(info.get("filesize"), int):
+                fmt.filesize = info["filesize"]
+        except Exception:
+            pass
+        finally:
+            client.close()
+
+    with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+        list(pool.map(_probe_one, targets))
+
+
 def _attach_proxy_urls(formats: list[MediaFormat]) -> None:
     """Attach signed /api/proxy URLs for direct playback/download bypassing Referer checks."""
+    _probe_missing_sizes(formats)
     for fmt in formats:
         if fmt.protocol == "ytdlp":
             continue

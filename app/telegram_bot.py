@@ -339,8 +339,7 @@ class TelegramBotService:
         sid = self._cache.put(result)
         buttons: list[list[dict[str, str]]] = []
         for idx, fmt in enumerate(choices[:8]):
-            buttons.append([{"text": f"Download: {fmt.label()}", "callback_data": f"dl:{sid}:{idx}"}])
-        buttons.append([{"text": "Get Direct / Proxy Link (2h)", "callback_data": f"lk:{sid}:0"}])
+            buttons.append([{"text": fmt.label(), "callback_data": f"dl:{sid}:{idx}"}])
 
         summary = (
             f"{result.title[:120]}\n"

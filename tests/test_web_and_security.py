@@ -123,7 +123,7 @@ def test_telegram_asks_quality_when_multiple_and_auto_downloads_when_single(monk
     bot._handle_message(100, "https://example.com/v1")
     assert len(downloaded) == 0
     assert "Which quality do you want?" in edited_messages[-1][0]
-    assert len(edited_messages[-1][1]["reply_markup"]["inline_keyboard"]) == 3
+    assert len(edited_messages[-1][1]["reply_markup"]["inline_keyboard"]) == 2
 
     single = ExtractResult(
         source_url="https://example.com/v2",
