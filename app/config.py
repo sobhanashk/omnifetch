@@ -58,6 +58,8 @@ class Settings:
     enable_playwright: str
     ffmpeg_path: str | None
     proxy_url: str | None
+    remote_sniffer_url: str | None
+    remote_sniffer_token: str
 
     @property
     def max_tg_file_bytes(self) -> int:
@@ -95,6 +97,8 @@ def load_settings() -> Settings:
         enable_playwright=os.getenv("ENABLE_PLAYWRIGHT", "auto").strip().lower(),
         ffmpeg_path=ffmpeg_path,
         proxy_url=os.getenv("PROXY_URL", "").strip() or None,
+        remote_sniffer_url=os.getenv("REMOTE_SNIFFER_URL", "").strip().rstrip("/") or None,
+        remote_sniffer_token=os.getenv("REMOTE_SNIFFER_TOKEN", "").strip(),
     )
 
 

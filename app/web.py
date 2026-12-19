@@ -11,9 +11,11 @@ from flask import Flask, Response, jsonify, render_template, request, send_file,
 
 from app.config import settings
 from app.extractors.browser_extractor import is_playwright_available
-from app.extractors.http_client import DEFAULT_USER_AGENT
-from app.extractors.pipeline import extract_media
+from app.extractors.hls_parser import parse_m3u8
+from app.extractors.http_client import DEFAULT_USER_AGENT, SmartHttpClient
+from app.extractors.pipeline import _attach_proxy_urls, extract_media
 from app.jobs import job_manager
+from app.models import ExtractResult, MediaFormat
 from app.security import sanitize_filename, validate_public_url, verify_token
 from app.telegram_bot import bot_service
 
@@ -45,6 +47,7 @@ def create_app() -> Flask:
                 "ffmpeg": bool(settings.ffmpeg_path),
                 "curl_cffi": has_curl_cffi,
                 "playwright": is_playwright_available(),
+                "remote_sniffer": bool(settings.remote_sniffer_url),
                 "telegram_enabled": bot_service.enabled,
                 "telegram_mode": settings.telegram_mode,
             }
@@ -78,6 +81,84 @@ def create_app() -> Flask:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
             return jsonify({"error": f"Extraction failed: {exc}"}), 500
+
+    @app.post("/api/ingest")
+    def api_ingest() -> tuple[Response, int] | Response:
+        """Accept media URLs sniffed directly in the user's browser via bookmarklet."""
+        from urllib.parse import urlparse
+
+        payload = request.get_json(silent=True) or {}
+        page_url = str(payload.get("page_url") or "").strip()
+        title = str(payload.get("title") or "Video").strip()
+        cookie = str(payload.get("cookie") or "").strip()
+        raw_urls = payload.get("urls") if isinstance(payload.get("urls"), list) else []
+
+        if page_url:
+            ok, reason = validate_public_url(page_url)
+            if not ok:
+                return jsonify({"error": reason}), 400
+
+        req_headers: dict[str, str] = {}
+        if page_url:
+            req_headers["Referer"] = page_url
+        if cookie:
+            req_headers["Cookie"] = cookie
+
+        formats: list[MediaFormat] = []
+        seen: set[str] = set()
+        http_client = SmartHttpClient(timeout=10, proxy_url=settings.proxy_url)
+        try:
+            for idx, raw_u in enumerate(raw_urls[:25], start=1):
+                u = str(raw_u or "").strip()
+                if not u or u in seen:
+                    continue
+                ok, _ = validate_public_url(u)
+                if not ok:
+                    continue
+                seen.add(u)
+                low = u.lower()
+                proto = "hls" if ".m3u8" in low else ("dash" if ".mpd" in low else "http")
+                if proto == "hls":
+                    try:
+                        pl_resp = http_client.get(u, referer=page_url or None, headers=req_headers, timeout=8)
+                        variants = parse_m3u8(pl_resp.url, pl_resp.text, headers=req_headers, source_engine="bookmarklet")
+                        if variants:
+                            formats.extend(variants)
+                            continue
+                    except Exception:
+                        pass
+                ext = "mp4"
+                for cand in ("webm", "mkv", "mov", "mp4"):
+                    if f".{cand}" in low:
+                        ext = cand
+                        break
+                formats.append(
+                    MediaFormat(
+                        format_id=f"bm-{idx}",
+                        url=u,
+                        ext=ext,
+                        quality="HLS" if proto == "hls" else ("DASH" if proto == "dash" else "Browser Capture"),
+                        protocol=proto,
+                        has_audio=True,
+                        source_engine="bookmarklet",
+                        headers=dict(req_headers),
+                        note="Captured from your browser",
+                    )
+                )
+        finally:
+            http_client.close()
+
+        formats.sort(key=lambda f: f.score(), reverse=True)
+        _attach_proxy_urls(formats, title)
+        res = ExtractResult(
+            source_url=page_url or (formats[0].url if formats else ""),
+            title=title,
+            platform=urlparse(page_url).hostname if page_url else "browser",
+            extractor="bookmarklet",
+            formats=formats,
+            engines_tried=["bookmarklet"],
+        )
+        return jsonify(res.to_dict())
 
     @app.post("/api/download")
     def api_download() -> tuple[Response, int] | Response:

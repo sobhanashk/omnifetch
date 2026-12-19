@@ -193,3 +193,29 @@ def test_proxy_download_uses_video_title_filename(monkeypatch):
     resp = client.get(f"{fmt.proxy_url}&dl=1")
     assert resp.status_code == 200
     assert resp.headers.get("Content-Disposition") == 'attachment; filename="My Cool Video.mp4"'
+
+
+def test_api_ingest_bookmarklet_and_ssrf_filter(monkeypatch):
+    monkeypatch.setattr("app.web.validate_public_url", lambda u: (not u.startswith("http://127."), "blocked"))
+    monkeypatch.setattr("app.extractors.pipeline._probe_missing_sizes", lambda *a: None)
+    app = create_app()
+    client = app.test_client()
+    resp = client.post(
+        "/api/ingest",
+        json={
+            "page_url": "https://blocked-site.example/watch/1",
+            "title": "Captured Clip",
+            "cookie": "cf_clearance=xyz",
+            "urls": [
+                "https://cdn.example/clip.mp4",
+                "http://127.0.0.1/internal.mp4",
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["extractor"] == "bookmarklet"
+    assert len(data["formats"]) == 1
+    assert data["formats"][0]["url"] == "https://cdn.example/clip.mp4"
+    assert data["formats"][0]["headers"]["Cookie"] == "cf_clearance=xyz"
+    assert data["formats"][0]["proxy_url"].startswith("/api/proxy?token=")

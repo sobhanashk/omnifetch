@@ -26,6 +26,7 @@ async function loadHealth() {
       { label: "yt-dlp", ok: true },
       { label: "curl_cffi", ok: data.curl_cffi },
       { label: "ffmpeg", ok: data.ffmpeg },
+      { label: "Remote Sniffer", ok: data.remote_sniffer },
       { label: "Playwright", ok: data.playwright },
       { label: `TG Bot (${data.telegram_mode})`, ok: data.telegram_enabled },
     ];
@@ -266,4 +267,57 @@ form.addEventListener("submit", async (e) => {
   }
 });
 
+function setupBookmarklet() {
+  const origin = window.location.origin;
+  const code = `javascript:(()=>{const u=new Set();const add=x=>{if(x&&/^https?:\\/\\//i.test(x)&&!/(preview|thumb|\\.(jpg|png|gif|webp|svg|css|js)(\\?|$))/i.test(x))u.add(x);};document.querySelectorAll('video,source').forEach(e=>{add(e.currentSrc);add(e.src);add(e.getAttribute('data-src'));});performance.getEntriesByType('resource').forEach(r=>{if(/(\\.m3u8|\\.mpd|\\.mp4|\\.webm|\\.mkv|\\\/get_file\\\/|videoplayback)/i.test(r.name))add(r.name);});const urls=[...u];if(!urls.length){window.open('${origin}/?url='+encodeURIComponent(location.href),'_blank');return;}const p=btoa(unescape(encodeURIComponent(JSON.stringify({page_url:location.href,title:document.title||'Video',cookie:document.cookie||'',urls:urls.slice(0,20)}))));window.open('${origin}/?ingest='+encodeURIComponent(p),'_blank');})();`;
+  const link = document.getElementById("bookmarklet-link");
+  const copyBtn = document.getElementById("copy-bm-btn");
+  if (link) link.href = code;
+  if (copyBtn) {
+    copyBtn.onclick = async () => {
+      await navigator.clipboard.writeText(code);
+      copyBtn.textContent = "Copied!";
+      setTimeout(() => (copyBtn.textContent = "Copy Bookmarklet Code"), 1500);
+    };
+  }
+}
+
+async function handleQueryBootstrap() {
+  const params = new URLSearchParams(window.location.search);
+  const ingest = params.get("ingest");
+  const preUrl = params.get("url");
+
+  if (ingest) {
+    window.history.replaceState({}, document.title, "/");
+    showBanner("Importing streams captured from your browser...", "info");
+    try {
+      const jsonStr = decodeURIComponent(escape(atob(ingest)));
+      const payload = JSON.parse(jsonStr);
+      const res = await fetch("/api/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showBanner(data.error || "Ingest failed", "error");
+        return;
+      }
+      hideBanner();
+      renderResult(data);
+    } catch (err) {
+      showBanner(`Bookmarklet ingest error: ${err.message}`, "error");
+    }
+    return;
+  }
+
+  if (preUrl) {
+    urlInput.value = preUrl;
+    window.history.replaceState({}, document.title, "/");
+    form.dispatchEvent(new Event("submit"));
+  }
+}
+
 loadHealth();
+setupBookmarklet();
+handleQueryBootstrap();

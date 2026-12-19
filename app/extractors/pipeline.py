@@ -9,6 +9,7 @@ from app.config import settings
 from app.extractors.browser_extractor import extract_with_browser, is_playwright_available
 from app.extractors.deep_extractor import extract_deep
 from app.extractors.http_client import SmartHttpClient
+from app.extractors.remote_sniffer import extract_with_remote_sniffer
 from app.extractors.ytdlp_extractor import extract_with_ytdlp
 from app.models import ExtractResult, MediaFormat
 from app.security import sanitize_filename, sign_token, validate_public_url
@@ -132,7 +133,17 @@ def extract_media(
         _attach_proxy_urls(merged.formats, merged.title)
         return merged
 
-    # Stage 3: Optional Playwright headless browser network sniffer.
+    # Stage 3a: Remote headless browser sniffer (for shared hosts like cPanel without Chromium).
+    if settings.remote_sniffer_url:
+        rs_result = extract_with_remote_sniffer(cleaned_url, timeout=max(settings.request_timeout, 35))
+        engines_tried.append("remote-sniffer")
+        if rs_result and rs_result.formats:
+            rs_result.engines_tried = engines_tried
+            rs_result.warnings.extend(warnings)
+            _attach_proxy_urls(rs_result.formats, rs_result.title)
+            return rs_result
+
+    # Stage 3b: Local Playwright headless browser network sniffer.
     allow_pw = (
         use_browser
         if use_browser is not None
