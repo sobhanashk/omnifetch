@@ -19,6 +19,22 @@ def _parse_attr_list(raw: str) -> dict[str, str]:
     return attrs
 
 
+def estimate_m3u8_duration(content: str) -> float | None:
+    """Sum #EXTINF segment durations in a media playlist."""
+    total = 0.0
+    found = False
+    for line in content.splitlines():
+        line = line.strip()
+        if line.startswith("#EXTINF:"):
+            val = line.split(":", 1)[1].split(",", 1)[0].strip()
+            try:
+                total += float(val)
+                found = True
+            except ValueError:
+                pass
+    return total if found and total > 0 else None
+
+
 def parse_m3u8(
     playlist_url: str,
     content: str,

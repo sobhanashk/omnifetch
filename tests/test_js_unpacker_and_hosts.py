@@ -1,6 +1,6 @@
 """Unit tests for JS unpacker, third-party host resolvers, and HLS/DASH parsers."""
 
-from app.extractors.hls_parser import parse_mpd, parse_m3u8
+from app.extractors.hls_parser import estimate_m3u8_duration, parse_mpd, parse_m3u8
 from app.extractors.host_resolvers import resolve_third_party_host
 from app.extractors.http_client import SmartHttpClient
 from app.extractors.js_unpacker import decode_js_escapes, expand_script_variants, unpack_packed_js
@@ -112,3 +112,8 @@ def test_kvs_player_resolver():
     assert "https://cdn.site.example/get_file/1/abc/1000/1001/1001.mp4/?br=500" in urls
     assert "https://cdn.site.example/get_file/1/def/1000/1001/1001_720p.mp4/" in urls
     assert "https://cdn.site.example/videos/not-a-video-page/" not in urls
+
+
+def test_estimate_m3u8_duration():
+    pl = "#EXTM3U\n#EXTINF:10.5,\nseg1.ts\n#EXTINF:9.5,\nseg2.ts\n#EXT-X-ENDLIST\n"
+    assert estimate_m3u8_duration(pl) == 20.0

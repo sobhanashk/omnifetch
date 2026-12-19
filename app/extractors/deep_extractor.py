@@ -8,7 +8,7 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
-from app.extractors.hls_parser import parse_mpd, parse_m3u8
+from app.extractors.hls_parser import estimate_m3u8_duration, parse_mpd, parse_m3u8
 from app.extractors.host_resolvers import resolve_third_party_host
 from app.extractors.http_client import SmartHttpClient
 from app.extractors.js_unpacker import expand_script_variants
@@ -232,6 +232,20 @@ def _expand_manifest_if_needed(
     if fmt.protocol == "hls" and "#EXTM3U" in resp.text:
         variants = parse_m3u8(resp.url, resp.text, headers=fmt.headers, source_engine=fmt.source_engine)
         if variants:
+            # Estimate filesize for HLS variants using duration from one media playlist.
+            dur = estimate_m3u8_duration(resp.text)
+            if dur is None and variants[0].url != resp.url:
+                try:
+                    sub_resp = client.get(variants[0].url, referer=referer, headers=fmt.headers, timeout=8)
+                    if sub_resp.status_code < 400 and "#EXTINF:" in sub_resp.text:
+                        dur = estimate_m3u8_duration(sub_resp.text)
+                except Exception:
+                    pass
+            if dur:
+                for v in variants:
+                    if not v.filesize and v.tbr:
+                        v.filesize = int((v.tbr * 1000.0 / 8.0) * dur)
+
             # Keep master playlist as a fallback/auto option plus all resolved variants.
             auto_fmt = MediaFormat(
                 format_id=f"{fmt.format_id}-auto",
