@@ -377,7 +377,13 @@ def extract_deep(
         script_media, script_iframes = _scan_text_for_urls(resp.text, resp.url)
 
         for cand in [*meta_urls, *dom_media, *script_media]:
-            _add_candidate(cand, resp.url, engine="deep-iframe" if depth > 0 else "deep-html")
+            low_cand = cand.lower().split("?", 1)[0]
+            if any(low_cand.endswith(ext) for ext in (".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".mov", ".m4v", ".flv")):
+                _add_candidate(cand, resp.url, engine="deep-iframe" if depth > 0 else "deep-html")
+            elif cand in meta_urls and depth < max_depth:
+                norm_meta = _normalize_candidate_url(cand, resp.url)
+                if norm_meta and norm_meta not in visited_pages:
+                    dom_iframes.append(norm_meta)
 
         # 3. Recurse into iframes / embeds.
         iframe_queue: list[str] = []

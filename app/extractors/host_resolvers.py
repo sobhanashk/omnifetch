@@ -263,10 +263,88 @@ def _resolve_packed_sources(url: str, html_text: str, client: SmartHttpClient) -
     return formats
 
 
+def _deobfuscate_kvs_url(raw_url: str, license_code: str) -> str:
+    """Decode KVS kt_player function/0/... obfuscated video URLs using license_code."""
+    if not raw_url.startswith("function/0/"):
+        return raw_url
+    clean_url = raw_url[len("function/0/"):]
+    digits = "".join(ch for ch in license_code if ch.isdigit())
+    if not digits:
+        return clean_url
+    # Standard KVS hash deobfuscation
+    parts = clean_url.split("/")
+    if len(parts) < 6:
+        return clean_url
+    vid_hash = parts[5] if len(parts[5]) >= 32 else ""
+    if not vid_hash:
+        return clean_url
+    seed = "".join(str(int(digits[i]) + int(digits[i + 1]) if i + 1 < len(digits) else int(digits[i])) for i in range(0, len(digits), 2))
+    # Fallback: yt-dlp KVS algorithm uses 16-char license code sum mod
+    hash_prefix = list(vid_hash[:32])
+    code_digits = [int(c) for c in digits]
+    if code_digits:
+        n = len(hash_prefix)
+        for i in range(n - 1, -1, -1):
+            offset = sum(code_digits[i:]) % n
+            hash_prefix[i], hash_prefix[offset] = hash_prefix[offset], hash_prefix[i]
+        parts[5] = "".join(hash_prefix) + vid_hash[32:]
+    return "/".join(parts)
+
+
+def _resolve_kvs_player(url: str, html_text: str) -> list[MediaFormat]:
+    """Resolve KVS (kt_player) flashvars video_url / video_alt_url* streams."""
+    if "kt_player" not in html_text and "license_code" not in html_text:
+        return []
+    lic_m = re.search(r"""license_code\s*:\s*['"]([^'"]+)['"]""", html_text)
+    license_code = lic_m.group(1) if lic_m else ""
+
+    formats: list[MediaFormat] = []
+    seen: set[str] = set()
+    for key in ("video_url", "video_alt_url", "video_alt_url2", "video_alt_url3", "video_alt_url4"):
+        m = re.search(rf"""\b{key}\s*:\s*['"]([^'"]+)['"]""", html_text)
+        if not m:
+            continue
+        raw_val = m.group(1).strip()
+        if not raw_val or raw_val in seen:
+            continue
+        decoded = _deobfuscate_kvs_url(raw_val, license_code)
+        if not decoded.startswith("http"):
+            continue
+        low = decoded.lower()
+        if not any(ext in low for ext in (".mp4", ".m3u8", ".mpd", ".webm", "/get_file/")):
+            continue
+        seen.add(decoded)
+
+        label_m = re.search(rf"""\b{key}_text\s*:\s*['"]([^'"]+)['"]""", html_text)
+        quality = label_m.group(1).strip() if label_m else ("HD" if "alt" in key else "Standard")
+        h_m = re.search(r"(\d{3,4})p", quality)
+        height = int(h_m.group(1)) if h_m else None
+        proto = "hls" if ".m3u8" in decoded.lower() else "http"
+
+        formats.append(
+            MediaFormat(
+                format_id=f"kvs-{key}",
+                url=decoded,
+                ext="mp4",
+                quality=quality,
+                height=height,
+                protocol=proto,
+                has_audio=True,
+                source_engine="host-kvs",
+                headers={"Referer": url},
+                note=f"KVS kt_player ({quality})",
+            )
+        )
+    return formats
+
+
 def resolve_third_party_host(url: str, html_text: str, client: SmartHttpClient) -> list[MediaFormat]:
     """Run specialized host resolvers matched by domain or page signatures."""
     host = (urlparse(url).hostname or "").lower()
     formats: list[MediaFormat] = []
+
+    if "kt_player" in html_text or ("license_code" in html_text and "video_url" in html_text):
+        formats.extend(_resolve_kvs_player(url, html_text))
 
     if any(k in host for k in ("dood", "d000d", "ds2play", "do7go", "dooood")) or "/pass_md5/" in html_text:
         formats.extend(_resolve_dood(url, html_text, client))

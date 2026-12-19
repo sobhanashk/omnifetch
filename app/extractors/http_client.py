@@ -60,12 +60,14 @@ class SmartHttpClient:
         self,
         referer: str | None = None,
         extra_headers: dict[str, str] | None = None,
+        include_default_ua: bool = True,
     ) -> dict[str, str]:
-        headers = {
-            "User-Agent": DEFAULT_USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        headers: dict[str, str] = {
             "Accept-Language": "en-US,en;q=0.9",
         }
+        if include_default_ua:
+            headers["User-Agent"] = DEFAULT_USER_AGENT
+            headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         if referer:
             headers["Referer"] = referer
         if extra_headers:
@@ -80,13 +82,13 @@ class SmartHttpClient:
         timeout: int | None = None,
     ) -> HttpResponse:
         """Fetch URL text with Cloudflare-friendly TLS impersonation when available."""
-        req_headers = self._build_headers(referer=referer, extra_headers=headers)
         req_timeout = timeout or self.timeout
 
         if self._curl_session is not None:
             try:
+                curl_headers = self._build_headers(referer=referer, extra_headers=headers, include_default_ua=False)
                 kwargs: dict[str, Any] = {
-                    "headers": req_headers,
+                    "headers": curl_headers,
                     "timeout": req_timeout,
                     "allow_redirects": True,
                 }
@@ -104,6 +106,7 @@ class SmartHttpClient:
             except Exception:
                 pass
 
+        req_headers = self._build_headers(referer=referer, extra_headers=headers, include_default_ua=True)
         resp = self._httpx_client.get(url, headers=req_headers, timeout=req_timeout)
         resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
         return HttpResponse(

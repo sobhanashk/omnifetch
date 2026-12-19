@@ -162,9 +162,9 @@ class TelegramBotService:
                 self.send_message(chat_id, "Unauthorized user.")
                 return
             if async_exec:
-                self._pool.submit(self._handle_message, chat_id, text)
+                self._pool.submit(self._safe_handle_message, chat_id, text)
             else:
-                self._handle_message(chat_id, text)
+                self._safe_handle_message(chat_id, text)
 
         elif "callback_query" in update:
             cq = update["callback_query"]
@@ -181,9 +181,29 @@ class TelegramBotService:
                 return
             self.answer_callback(cq_id, "Processing...")
             if async_exec:
-                self._pool.submit(self._handle_callback, chat_id, message_id, data)
+                self._pool.submit(self._safe_handle_callback, chat_id, message_id, data)
             else:
-                self._handle_callback(chat_id, message_id, data)
+                self._safe_handle_callback(chat_id, message_id, data)
+
+    def _safe_handle_message(self, chat_id: int, text: str) -> None:
+        try:
+            self._handle_message(chat_id, text)
+        except Exception as exc:
+            logger.exception("Unhandled error in _handle_message")
+            try:
+                self.send_message(chat_id, f"Error processing request: {exc}")
+            except Exception:
+                pass
+
+    def _safe_handle_callback(self, chat_id: int, message_id: int, data: str) -> None:
+        try:
+            self._handle_callback(chat_id, message_id, data)
+        except Exception as exc:
+            logger.exception("Unhandled error in _handle_callback")
+            try:
+                self.edit_message(chat_id, message_id, f"Error processing action: {exc}")
+            except Exception:
+                pass
 
     def _handle_message(self, chat_id: int, text: str) -> None:
         if text.startswith("/start") or text.startswith("/help"):

@@ -82,6 +82,8 @@ function renderResult(data) {
 
   formatsList.innerHTML = "";
   if (!data.formats || data.formats.length === 0) {
+    const warnDetail = data.warnings && data.warnings.length > 0 ? ` Details: ${data.warnings.slice(0, 2).join(" | ")}` : "";
+    showBanner(`No playable video streams discovered.${warnDetail}`, "error");
     formatsList.innerHTML = `<div class="format-item">No playable video streams discovered. Try enabling Force Headless Browser Sniffer or providing Referer/Cookies.</div>`;
     return;
   }

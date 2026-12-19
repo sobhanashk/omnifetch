@@ -87,3 +87,28 @@ def test_parse_mpd_representations():
     assert len(formats) == 1
     assert formats[0].height == 1080
     assert formats[0].protocol == "dash"
+
+
+def test_kvs_player_resolver():
+    html = """
+    <script>
+    var flashvars = {
+      license_code: '$123456789012345',
+      video_url: 'https://cdn.site.example/get_file/1/abc/1000/1001/1001.mp4/?br=500',
+      video_url_text: '480p',
+      video_alt_url: 'https://cdn.site.example/videos/not-a-video-page/',
+      video_alt_url_text: '1080p',
+      video_alt_url2: 'https://cdn.site.example/get_file/1/def/1000/1001/1001_720p.mp4/',
+      video_alt_url2_text: '720p'
+    };
+    </script>
+    """
+    client = SmartHttpClient()
+    try:
+        formats = resolve_third_party_host("https://cdn.site.example/videos/demo/", html, client)
+    finally:
+        client.close()
+    urls = {f.url for f in formats}
+    assert "https://cdn.site.example/get_file/1/abc/1000/1001/1001.mp4/?br=500" in urls
+    assert "https://cdn.site.example/get_file/1/def/1000/1001/1001_720p.mp4/" in urls
+    assert "https://cdn.site.example/videos/not-a-video-page/" not in urls
