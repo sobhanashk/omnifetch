@@ -401,7 +401,9 @@ class TelegramBotService:
         result: ExtractResult,
         fmt: MediaFormat,
     ) -> None:
-        if fmt.protocol == "http" and fmt.filesize and fmt.filesize > settings.max_tg_file_bytes:
+        # Exact Content-Length for HTTP; 25% safety margin for estimated HLS/DASH sizes.
+        limit = settings.max_tg_file_bytes if fmt.protocol == "http" else int(settings.max_tg_file_bytes * 1.25)
+        if fmt.filesize and fmt.filesize > limit:
             self._deliver_link(chat_id, message_id, result, fmt)
             return
 
