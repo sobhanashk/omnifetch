@@ -5,6 +5,7 @@ __pycache__/
 *.pyo
 .env
 downloads/
+deploy_cpanel/
 tmp/
 logs/
 *.log

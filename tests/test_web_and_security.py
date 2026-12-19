@@ -93,3 +93,43 @@ def test_flask_routes_and_webhook(monkeypatch):
     )
     assert r_good_hook.status_code == 200
     assert len(called) == 1
+
+
+def test_default_ttl_is_two_hours():
+    assert settings.file_ttl_seconds == 7200
+
+
+def test_telegram_asks_quality_when_multiple_and_auto_downloads_when_single(monkeypatch):
+    from app.telegram_bot import TelegramBotService
+
+    bot = TelegramBotService(token="123:fake")
+    sent_messages = []
+    edited_messages = []
+    downloaded = []
+
+    monkeypatch.setattr(bot, "send_message", lambda cid, txt, **kw: sent_messages.append((txt, kw)) or {"ok": True, "result": {"message_id": 10}})
+    monkeypatch.setattr(bot, "edit_message", lambda cid, mid, txt, **kw: edited_messages.append((txt, kw)) or {"ok": True})
+    monkeypatch.setattr(bot, "_download_and_deliver", lambda cid, mid, res, fmt: downloaded.append(fmt.format_id))
+
+    multi = ExtractResult(
+        source_url="https://example.com/v1",
+        title="Multi Quality",
+        formats=[
+            MediaFormat(format_id="1080", url="https://cdn.example/1080.mp4", height=1080, ext="mp4"),
+            MediaFormat(format_id="720", url="https://cdn.example/720.mp4", height=720, ext="mp4"),
+        ],
+    )
+    monkeypatch.setattr("app.telegram_bot.extract_media", lambda *a, **kw: multi)
+    bot._handle_message(100, "https://example.com/v1")
+    assert len(downloaded) == 0
+    assert "Which quality do you want?" in edited_messages[-1][0]
+    assert len(edited_messages[-1][1]["reply_markup"]["inline_keyboard"]) == 3
+
+    single = ExtractResult(
+        source_url="https://example.com/v2",
+        title="Single Quality",
+        formats=[MediaFormat(format_id="only", url="https://cdn.example/only.mp4", height=720, ext="mp4")],
+    )
+    monkeypatch.setattr("app.telegram_bot.extract_media", lambda *a, **kw: single)
+    bot._handle_message(100, "https://example.com/v2")
+    assert downloaded == ["only"]

@@ -133,7 +133,7 @@ def create_app() -> Flask:
     @app.get("/api/proxy")
     def api_proxy() -> tuple[Response, int] | Response:
         token = request.args.get("token", "")
-        data = verify_token(token, settings.app_secret, max_age_seconds=7200)
+        data = verify_token(token, settings.app_secret, max_age_seconds=settings.file_ttl_seconds)
         if not data or not data.get("url"):
             return jsonify({"error": "Invalid or expired stream token."}), 403
 

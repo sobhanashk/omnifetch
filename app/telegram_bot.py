@@ -241,22 +241,45 @@ class TelegramBotService:
                 self.send_message(chat_id, err_text)
             return
 
+        choices = self._pick_distinct_formats(result.formats)
+        if len(choices) == 1:
+            if msg_id:
+                self._download_and_deliver(chat_id, msg_id, result, choices[0])
+            else:
+                sent = self.send_message(chat_id, f"Downloading ({choices[0].label()})...")
+                self._download_and_deliver(chat_id, sent.get("result", {}).get("message_id", 0), result, choices[0])
+            return
+
+        result.formats = choices
         sid = self._cache.put(result)
         buttons: list[list[dict[str, str]]] = []
-        for idx, fmt in enumerate(result.formats[:6]):
+        for idx, fmt in enumerate(choices[:8]):
             buttons.append([{"text": f"Download: {fmt.label()}", "callback_data": f"dl:{sid}:{idx}"}])
-        buttons.append([{"text": "Get Direct / Proxy Link", "callback_data": f"lk:{sid}:0"}])
+        buttons.append([{"text": "Get Direct / Proxy Link (2h)", "callback_data": f"lk:{sid}:0"}])
 
         summary = (
             f"{result.title[:120]}\n"
             f"Platform: {result.platform} | Engine: {result.extractor}\n"
-            f"Found {len(result.formats)} stream(s). Choose an option:"
+            f"Multiple qualities found ({len(choices)}). Which quality do you want?"
         )
         markup = {"inline_keyboard": buttons}
         if msg_id:
             self.edit_message(chat_id, msg_id, summary, reply_markup=markup)
         else:
             self.send_message(chat_id, summary, reply_markup=markup)
+
+    @staticmethod
+    def _pick_distinct_formats(formats: list[MediaFormat]) -> list[MediaFormat]:
+        """Keep best format per distinct (height, is_audio_only, ext, protocol)."""
+        seen_keys: set[tuple[int | None, bool, str, str]] = set()
+        distinct: list[MediaFormat] = []
+        for fmt in formats:
+            key = (fmt.height, fmt.is_audio_only, fmt.ext, fmt.protocol)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            distinct.append(fmt)
+        return distinct or formats
 
     def _handle_callback(self, chat_id: int, message_id: int, data: str) -> None:
         parts = data.split(":")
@@ -276,13 +299,19 @@ class TelegramBotService:
         fmt: MediaFormat = result.formats[idx]
         if action == "lk":
             link = f"{settings.public_base_url}{fmt.proxy_url}" if fmt.proxy_url else fmt.url
-            self.send_message(chat_id, f"Direct/Proxy Link ({fmt.label()}):\n{link}")
+            ttl_hours = max(1, round(settings.file_ttl_seconds / 3600))
+            self.send_message(chat_id, f"Direct/Proxy Link ({fmt.label()}, expires in {ttl_hours}h):\n{link}")
             return
 
         if action != "dl":
             return
 
-        self.edit_message(chat_id, message_id, f"Downloading ({fmt.label()})...\n{result.title[:80]}")
+        self._download_and_deliver(chat_id, message_id, result, fmt)
+
+    def _download_and_deliver(self, chat_id: int, message_id: int, result: ExtractResult, fmt: MediaFormat) -> None:
+        ttl_hours = max(1, round(settings.file_ttl_seconds / 3600))
+        if message_id:
+            self.edit_message(chat_id, message_id, f"Downloading ({fmt.label()})...\n{result.title[:80]}")
         saved_path: Path | None = None
         try:
             saved_path = download_media(
@@ -297,7 +326,8 @@ class TelegramBotService:
             )
             size = saved_path.stat().st_size
             if size <= settings.max_tg_file_bytes:
-                self.edit_message(chat_id, message_id, f"Uploading to Telegram ({size / (1024 * 1024):.1f} MB)...")
+                if message_id:
+                    self.edit_message(chat_id, message_id, f"Uploading to Telegram ({size / (1024 * 1024):.1f} MB)...")
                 tg_resp = self.send_media_file(
                     chat_id,
                     saved_path,
@@ -305,7 +335,8 @@ class TelegramBotService:
                     is_audio=fmt.is_audio_only,
                 )
                 if tg_resp.get("ok"):
-                    self.edit_message(chat_id, message_id, f"Sent: {result.title[:100]}")
+                    if message_id:
+                        self.edit_message(chat_id, message_id, f"Sent: {result.title[:100]}")
                     saved_path.unlink(missing_ok=True)
                     return
                 raise RuntimeError(tg_resp.get("description", "Telegram upload failed"))
@@ -313,21 +344,23 @@ class TelegramBotService:
             token = sign_token({"file": saved_path.name}, settings.app_secret)
             dl_url = f"{settings.public_base_url}/api/files/{token}"
             mb = size / (1024 * 1024)
-            self.edit_message(
-                chat_id,
-                message_id,
+            text = (
                 f"File is {mb:.1f} MB (exceeds Telegram {settings.max_tg_file_mb} MB bot limit).\n"
-                f"Download directly from web server:\n{dl_url}",
+                f"Download link (expires in {ttl_hours} hours):\n{dl_url}"
             )
+            if message_id:
+                self.edit_message(chat_id, message_id, text)
+            else:
+                self.send_message(chat_id, text)
         except Exception as exc:
             if saved_path and saved_path.exists():
                 saved_path.unlink(missing_ok=True)
             fallback = f"{settings.public_base_url}{fmt.proxy_url}" if fmt.proxy_url else fmt.url
-            self.edit_message(
-                chat_id,
-                message_id,
-                f"Server download/upload failed: {exc}\n\nTry direct/proxy link:\n{fallback}",
-            )
+            err_text = f"Server download/upload failed: {exc}\n\nTry link (expires in {ttl_hours}h):\n{fallback}"
+            if message_id:
+                self.edit_message(chat_id, message_id, err_text)
+            else:
+                self.send_message(chat_id, err_text)
 
     def run_polling_forever(self, stop_event: threading.Event | None = None) -> None:
         """Run Telegram long-polling loop (for local dev or VPS without webhook)."""

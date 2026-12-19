@@ -85,7 +85,7 @@ def load_settings() -> Settings:
         port=_parse_int(os.getenv("PORT"), 5000),
         debug=_parse_bool(os.getenv("DEBUG"), False),
         download_dir=download_dir,
-        file_ttl_seconds=_parse_int(os.getenv("FILE_TTL_SECONDS"), 3600),
+        file_ttl_seconds=_parse_int(os.getenv("FILE_TTL_SECONDS"), 7200),
         max_tg_file_mb=_parse_int(os.getenv("MAX_TG_FILE_MB"), 49),
         request_timeout=_parse_int(os.getenv("REQUEST_TIMEOUT"), 25),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
