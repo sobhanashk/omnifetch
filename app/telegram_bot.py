@@ -12,10 +12,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import quote
+
 import httpx
 
 from app.config import settings
-from app.downloader import DownloadCancelledError, download_media
+from app.downloader import DownloadCancelledError, DownloadTimeoutError, download_media
 from app.extractors.browser_extractor import is_playwright_available
 from app.extractors.pipeline import extract_media
 from app.models import ExtractResult, MediaFormat
@@ -499,14 +501,31 @@ class TelegramBotService:
         force_link: bool = False,
     ) -> None:
         ttl_hours = max(1, round(settings.file_ttl_seconds / 3600))
+        started_at = time.time()
+        last_progress_at = [started_at]
         last_update = [0.0]
+        max_download_seconds = 100.0 if settings.telegram_mode == "webhook" else 600.0
+        stall_seconds = 30.0
         cancel_id = uuid.uuid4().hex[:10]
         cancel_dir = settings.download_dir / ".cancel"
         cancel_dir.mkdir(parents=True, exist_ok=True)
         cancel_flag = cancel_dir / f"{cancel_id}.cancel"
         cancel_markup = {"inline_keyboard": [[{"text": "Cancel Download", "callback_data": f"cx:{cancel_id}:0"}]]}
 
+        def _check_abort() -> bool:
+            if cancel_flag.exists():
+                return True
+            now = time.time()
+            if now - last_progress_at[0] > stall_seconds:
+                raise DownloadTimeoutError(f"Download stalled (no data for {int(stall_seconds)}s).")
+            if now - started_at > max_download_seconds:
+                raise DownloadTimeoutError(
+                    f"Download exceeded {int(max_download_seconds)}s server webhook limit."
+                )
+            return False
+
         def _throttled_edit(stage: str, pct: float, done: int, total: int | None, allow_cancel: bool = False) -> None:
+            last_progress_at[0] = time.time()
             if not message_id:
                 return
             now = time.time()
@@ -543,7 +562,7 @@ class TelegramBotService:
                 headers=fmt.headers,
                 output_dir=settings.download_dir,
                 progress_cb=lambda pct, dl, tot, _spd: _throttled_edit("Downloading", pct, dl, tot, allow_cancel=True),
-                cancel_check=cancel_flag.exists,
+                cancel_check=_check_abort,
             )
             size = saved_path.stat().st_size
             if not force_link and size <= settings.max_tg_file_bytes:
@@ -587,6 +606,22 @@ class TelegramBotService:
                 self.edit_message(chat_id, message_id, "Download cancelled.")
             else:
                 self.send_message(chat_id, "Download cancelled.")
+        except DownloadTimeoutError as exc:
+            if saved_path and saved_path.exists():
+                saved_path.unlink(missing_ok=True)
+            web_url = f"{settings.public_base_url}/?url={quote(result.source_url, safe='')}"
+            if fmt.protocol == "http" and fmt.proxy_url:
+                direct = f"{settings.public_base_url}{fmt.proxy_url}&dl=1"
+                err_text = f"{exc}\n\nDirect link (expires in {ttl_hours}h):\n{direct}"
+            else:
+                err_text = (
+                    f"{exc}\n"
+                    f"Partial file cleaned up. Download this large video via Web UI instead:\n{web_url}"
+                )
+            if message_id:
+                self.edit_message(chat_id, message_id, err_text)
+            else:
+                self.send_message(chat_id, err_text)
         except Exception as exc:
             if saved_path and saved_path.exists():
                 saved_path.unlink(missing_ok=True)

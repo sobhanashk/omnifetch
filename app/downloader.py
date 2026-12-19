@@ -35,6 +35,10 @@ class DownloadCancelledError(RuntimeError):
     """Raised when a user cancels an active download."""
 
 
+class DownloadTimeoutError(RuntimeError):
+    """Raised when a download stalls or exceeds allowed server duration."""
+
+
 def _make_unique_path(directory: Path, stem: str, ext: str) -> Path:
     safe_stem = sanitize_filename(stem)
     safe_ext = re.sub(r"[^a-zA-Z0-9]", "", ext or "mp4").lower() or "mp4"
@@ -174,7 +178,7 @@ def _download_http_parallel(
     try:
         with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
             list(pool.map(_fetch_range, ranges))
-    except DownloadCancelledError:
+    except (DownloadCancelledError, DownloadTimeoutError):
         out_path.unlink(missing_ok=True)
         raise
 
@@ -265,7 +269,7 @@ def _download_http_stream(
                         if progress_cb:
                             pct = (downloaded * 100.0 / total) if total else 0.0
                             progress_cb(min(pct, 99.0), downloaded, total, None)
-    except DownloadCancelledError:
+    except (DownloadCancelledError, DownloadTimeoutError):
         out_path.unlink(missing_ok=True)
         raise
     if progress_cb:
@@ -460,7 +464,7 @@ def _download_hls_pure_python(
                     if progress_cb:
                         pct = (completed * 100.0) / total_segs
                         progress_cb(min(pct, 99.0), downloaded_bytes, None, None)
-    except DownloadCancelledError:
+    except (DownloadCancelledError, DownloadTimeoutError):
         ts_path.unlink(missing_ok=True)
         raise
 
