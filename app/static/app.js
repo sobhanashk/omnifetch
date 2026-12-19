@@ -172,7 +172,7 @@ function pollJob(jobId) {
       const job = await res.json();
       activeJobs.set(jobId, job);
       renderJobs();
-      if (job.status === "done" || job.status === "error") {
+      if (job.status === "done" || job.status === "error" || job.status === "cancelled") {
         clearInterval(timer);
       }
     } catch {
@@ -215,6 +215,17 @@ function renderJobs() {
         a.href = `/api/files/${job.download_token}`;
         a.textContent = "Save File";
         right.appendChild(a);
+      } else if (job.status === "queued" || job.status === "downloading" || job.status === "processing") {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn-secondary";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.onclick = async () => {
+          cancelBtn.disabled = true;
+          cancelBtn.textContent = "Cancelling...";
+          await fetch(`/api/jobs/${job.job_id}/cancel`, { method: "POST" });
+        };
+        right.appendChild(cancelBtn);
       }
       item.append(info, right);
       jobsList.appendChild(item);

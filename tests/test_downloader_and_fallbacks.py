@@ -102,3 +102,20 @@ def test_parallel_range_download_reassembles_exact_bytes(tmp_path, monkeypatch):
     )
     assert out.read_bytes() == payload
     assert progress_calls[-1] == 100.0
+
+
+def test_parallel_download_cancel_deletes_partial_file(tmp_path, monkeypatch):
+    import pytest
+    from app import downloader
+
+    out = tmp_path / "cancel.mp4"
+    with pytest.raises(downloader.DownloadCancelledError):
+        downloader._download_http_parallel(
+            "https://cdn.example/video.mp4",
+            out,
+            {},
+            15000,
+            workers=6,
+            cancel_check=lambda: True,
+        )
+    assert not out.exists()

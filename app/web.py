@@ -198,6 +198,11 @@ def create_app() -> Flask:
             return jsonify({"error": "Job not found."}), 404
         return jsonify(job.to_dict())
 
+    @app.post("/api/jobs/<job_id>/cancel")
+    def api_job_cancel(job_id: str) -> tuple[Response, int] | Response:
+        job_manager.cancel_job(job_id)
+        return jsonify({"ok": True, "job_id": job_id, "status": "cancelled"})
+
     @app.get("/api/files/<token>")
     def api_download_file(token: str) -> tuple[Response, int] | Response:
         data = verify_token(token, settings.app_secret, max_age_seconds=settings.file_ttl_seconds)

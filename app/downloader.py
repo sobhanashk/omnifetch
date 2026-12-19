@@ -27,6 +27,11 @@ from app.security import sanitize_filename, validate_public_url
 
 
 ProgressCallback = Callable[[float, int, int | None, float | None], None]
+CancelCheck = Callable[[], bool]
+
+
+class DownloadCancelledError(RuntimeError):
+    """Raised when a user cancels an active download."""
 
 
 def _make_unique_path(directory: Path, stem: str, ext: str) -> Path:
@@ -88,6 +93,7 @@ def _download_http_parallel(
     total_size: int,
     workers: int = 6,
     progress_cb: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
 ) -> Path:
     """Download file using parallel HTTP Range requests into pre-allocated file."""
     part_size = (total_size + workers - 1) // workers
@@ -108,6 +114,8 @@ def _download_http_parallel(
     downloaded_counter = [0]
 
     def _fetch_range(byte_range: tuple[int, int]) -> None:
+        if cancel_check and cancel_check():
+            raise DownloadCancelledError("Download cancelled by user.")
         start, end = byte_range
         pos = start
         req_headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
@@ -129,6 +137,8 @@ def _download_http_parallel(
             chunk_iter = resp.iter_content(chunk_size=262144)
             with open(out_path, "r+b") as fh:
                 for chunk in chunk_iter:
+                    if cancel_check and cancel_check():
+                        raise DownloadCancelledError("Download cancelled by user.")
                     if not chunk:
                         continue
                     with write_lock:
@@ -147,6 +157,8 @@ def _download_http_parallel(
                     raise RuntimeError(f"Range HTTP {resp.status_code}")
                 with open(out_path, "r+b") as fh:
                     for chunk in resp.iter_bytes(chunk_size=262144):
+                        if cancel_check and cancel_check():
+                            raise DownloadCancelledError("Download cancelled by user.")
                         if not chunk:
                             continue
                         with write_lock:
@@ -158,8 +170,12 @@ def _download_http_parallel(
                         if progress_cb:
                             progress_cb(min(cur * 100.0 / total_size, 99.0), cur, total_size, None)
 
-    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-        list(pool.map(_fetch_range, ranges))
+    try:
+        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            list(pool.map(_fetch_range, ranges))
+    except DownloadCancelledError:
+        out_path.unlink(missing_ok=True)
+        raise
 
     if progress_cb:
         size = out_path.stat().st_size
@@ -172,11 +188,23 @@ def _download_http_stream(
     out_path: Path,
     headers: dict[str, str],
     progress_cb: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
 ) -> Path:
     total_size = _probe_range_support(media_url, headers)
     if total_size and total_size >= 1024 * 1024:
         try:
-            return _download_http_parallel(media_url, out_path, headers, total_size, workers=6, progress_cb=progress_cb)
+            return _download_http_parallel(
+                media_url,
+                out_path,
+                headers,
+                total_size,
+                workers=6,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+        except DownloadCancelledError:
+            out_path.unlink(missing_ok=True)
+            raise
         except Exception:
             out_path.unlink(missing_ok=True)
 
@@ -199,6 +227,8 @@ def _download_http_stream(
                 downloaded = 0
                 with open(out_path, "wb") as fh:
                     for chunk in resp.iter_content(chunk_size=262144):
+                        if cancel_check and cancel_check():
+                            raise DownloadCancelledError("Download cancelled by user.")
                         if not chunk:
                             continue
                         fh.write(chunk)
@@ -210,24 +240,33 @@ def _download_http_stream(
                     size = out_path.stat().st_size
                     progress_cb(100.0, size, size, None)
                 return out_path
+        except DownloadCancelledError:
+            out_path.unlink(missing_ok=True)
+            raise
         except Exception:
             pass
 
-    with httpx.Client(timeout=60, follow_redirects=True, proxy=settings.proxy_url) as client:
-        with client.stream("GET", media_url, headers=headers) as resp:
-            resp.raise_for_status()
-            total_raw = resp.headers.get("content-length")
-            total = int(total_raw) if total_raw and total_raw.isdigit() else None
-            downloaded = 0
-            with open(out_path, "wb") as fh:
-                for chunk in resp.iter_bytes(chunk_size=262144):
-                    if not chunk:
-                        continue
-                    fh.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb:
-                        pct = (downloaded * 100.0 / total) if total else 0.0
-                        progress_cb(min(pct, 99.0), downloaded, total, None)
+    try:
+        with httpx.Client(timeout=60, follow_redirects=True, proxy=settings.proxy_url) as client:
+            with client.stream("GET", media_url, headers=headers) as resp:
+                resp.raise_for_status()
+                total_raw = resp.headers.get("content-length")
+                total = int(total_raw) if total_raw and total_raw.isdigit() else None
+                downloaded = 0
+                with open(out_path, "wb") as fh:
+                    for chunk in resp.iter_bytes(chunk_size=262144):
+                        if cancel_check and cancel_check():
+                            raise DownloadCancelledError("Download cancelled by user.")
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if progress_cb:
+                            pct = (downloaded * 100.0 / total) if total else 0.0
+                            progress_cb(min(pct, 99.0), downloaded, total, None)
+    except DownloadCancelledError:
+        out_path.unlink(missing_ok=True)
+        raise
     if progress_cb:
         size = out_path.stat().st_size
         progress_cb(100.0, size, size, None)
@@ -288,6 +327,7 @@ def _download_hls_pure_python(
     out_path: Path,
     headers: dict[str, str],
     progress_cb: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
 ) -> Path:
     """Pure-Python HLS downloader fallback for hosts without ffmpeg."""
     with httpx.Client(timeout=30, follow_redirects=True, proxy=settings.proxy_url) as client:
@@ -366,6 +406,8 @@ def _download_hls_pure_python(
             init_bytes = init_resp.content
 
     def _fetch_seg(item: tuple[int, str, tuple[str, bytes | None] | None, int]) -> tuple[int, bytes]:
+        if cancel_check and cancel_check():
+            raise DownloadCancelledError("Download cancelled by user.")
         idx, seg_url, key_info, seq_num = item
         with httpx.Client(timeout=30, follow_redirects=True, proxy=settings.proxy_url) as seg_client:
             r = seg_client.get(seg_url, headers=headers)
@@ -382,22 +424,31 @@ def _download_hls_pure_python(
     ts_path = out_path.with_suffix(".ts") if not init_bytes else out_path
     total_segs = len(segments)
     tasks = [(i, seg[0], seg[1], seg[2]) for i, seg in enumerate(segments)]
-    results: dict[int, bytes] = {}
+    pending: dict[int, bytes] = {}
+    next_write = 0
+    completed = 0
     downloaded_bytes = 0
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for idx, data in pool.map(_fetch_seg, tasks):
-            results[idx] = data
-            downloaded_bytes += len(data)
-            if progress_cb:
-                pct = (len(results) * 100.0) / total_segs
-                progress_cb(min(pct, 99.0), downloaded_bytes, None, None)
-
-    with open(ts_path, "wb") as fh:
-        if init_bytes:
-            fh.write(init_bytes)
-        for i in range(total_segs):
-            fh.write(results[i])
+    try:
+        with open(ts_path, "wb") as fh:
+            if init_bytes:
+                fh.write(init_bytes)
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                for idx, data in pool.map(_fetch_seg, tasks):
+                    if cancel_check and cancel_check():
+                        raise DownloadCancelledError("Download cancelled by user.")
+                    pending[idx] = data
+                    completed += 1
+                    downloaded_bytes += len(data)
+                    while next_write in pending:
+                        fh.write(pending.pop(next_write))
+                        next_write += 1
+                    if progress_cb:
+                        pct = (completed * 100.0) / total_segs
+                        progress_cb(min(pct, 99.0), downloaded_bytes, None, None)
+    except DownloadCancelledError:
+        ts_path.unlink(missing_ok=True)
+        raise
 
     if progress_cb:
         size = ts_path.stat().st_size
@@ -411,8 +462,11 @@ def _download_with_ytdlp(
     format_spec: str,
     headers: dict[str, str],
     progress_cb: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
 ) -> Path:
     def _hook(d: dict[str, Any]) -> None:
+        if cancel_check and cancel_check():
+            raise DownloadCancelledError("Download cancelled by user.")
         if not progress_cb:
             return
         status = d.get("status")
@@ -472,6 +526,7 @@ def download_media(
     headers: dict[str, str] | None = None,
     output_dir: Path | None = None,
     progress_cb: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
 ) -> Path:
     """Download media file to output_dir using the optimal engine for its protocol."""
     target_dir = output_dir or settings.download_dir
@@ -488,7 +543,7 @@ def download_media(
 
     if protocol == "ytdlp" or format_id == "ytdlp-best-merged":
         fmt_spec = "bestvideo+bestaudio/best" if settings.ffmpeg_path else "best"
-        return _download_with_ytdlp(source_url, stem_path, fmt_spec, req_headers, progress_cb)
+        return _download_with_ytdlp(source_url, stem_path, fmt_spec, req_headers, progress_cb, cancel_check)
 
     if protocol in {"hls", "dash"}:
         if settings.ffmpeg_path:
@@ -497,13 +552,15 @@ def download_media(
             except Exception:
                 # Fallback to yt-dlp for resilient HLS/DASH segment handling.
                 try:
-                    return _download_with_ytdlp(media_url, stem_path, "best", req_headers, progress_cb)
+                    return _download_with_ytdlp(media_url, stem_path, "best", req_headers, progress_cb, cancel_check)
+                except DownloadCancelledError:
+                    raise
                 except Exception:
                     if protocol == "hls":
-                        return _download_hls_pure_python(media_url, out_path, req_headers, progress_cb)
+                        return _download_hls_pure_python(media_url, out_path, req_headers, progress_cb, cancel_check)
                     raise
         if protocol == "hls":
-            return _download_hls_pure_python(media_url, out_path, req_headers, progress_cb)
-        return _download_with_ytdlp(media_url, stem_path, "best", req_headers, progress_cb)
+            return _download_hls_pure_python(media_url, out_path, req_headers, progress_cb, cancel_check)
+        return _download_with_ytdlp(media_url, stem_path, "best", req_headers, progress_cb, cancel_check)
 
-    return _download_http_stream(media_url, out_path, req_headers, progress_cb)
+    return _download_http_stream(media_url, out_path, req_headers, progress_cb, cancel_check)

@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 
 from app.config import settings
-from app.downloader import download_media
+from app.downloader import DownloadCancelledError, download_media
 from app.extractors.browser_extractor import is_playwright_available
 from app.extractors.pipeline import extract_media
 from app.models import ExtractResult, MediaFormat
@@ -442,6 +442,14 @@ class TelegramBotService:
             self.send_message(chat_id, "Invalid action.")
             return
         action, sid, idx_str = parts
+        if action == "cx":
+            if re.fullmatch(r"[0-9a-f]{10}", sid):
+                cancel_dir = settings.download_dir / ".cancel"
+                cancel_dir.mkdir(parents=True, exist_ok=True)
+                (cancel_dir / f"{sid}.cancel").write_text("1", encoding="utf-8")
+                self.edit_message(chat_id, message_id, "Cancelling download...")
+            return
+
         if not idx_str.isdigit():
             return
         idx = int(idx_str)
@@ -492,8 +500,13 @@ class TelegramBotService:
     ) -> None:
         ttl_hours = max(1, round(settings.file_ttl_seconds / 3600))
         last_update = [0.0]
+        cancel_id = uuid.uuid4().hex[:10]
+        cancel_dir = settings.download_dir / ".cancel"
+        cancel_dir.mkdir(parents=True, exist_ok=True)
+        cancel_flag = cancel_dir / f"{cancel_id}.cancel"
+        cancel_markup = {"inline_keyboard": [[{"text": "Cancel Download", "callback_data": f"cx:{cancel_id}:0"}]]}
 
-        def _throttled_edit(stage: str, pct: float, done: int, total: int | None) -> None:
+        def _throttled_edit(stage: str, pct: float, done: int, total: int | None, allow_cancel: bool = False) -> None:
             if not message_id:
                 return
             now = time.time()
@@ -507,12 +520,17 @@ class TelegramBotService:
             else:
                 msg = f"{stage}: {done_mb:.1f} MB\n{result.title[:80]}"
             try:
-                self.edit_message(chat_id, message_id, msg)
+                self.edit_message(chat_id, message_id, msg, reply_markup=cancel_markup if allow_cancel else None)
             except Exception:
                 pass
 
         if message_id:
-            self.edit_message(chat_id, message_id, f"Downloading ({fmt.label()}): 0%\n{result.title[:80]}")
+            self.edit_message(
+                chat_id,
+                message_id,
+                f"Downloading ({fmt.label()}): 0%\n{result.title[:80]}",
+                reply_markup=cancel_markup,
+            )
         saved_path: Path | None = None
         try:
             saved_path = download_media(
@@ -524,7 +542,8 @@ class TelegramBotService:
                 protocol=fmt.protocol,
                 headers=fmt.headers,
                 output_dir=settings.download_dir,
-                progress_cb=lambda pct, dl, tot, _spd: _throttled_edit("Downloading", pct, dl, tot),
+                progress_cb=lambda pct, dl, tot, _spd: _throttled_edit("Downloading", pct, dl, tot, allow_cancel=True),
+                cancel_check=cancel_flag.exists,
             )
             size = saved_path.stat().st_size
             if not force_link and size <= settings.max_tg_file_bytes:
@@ -540,7 +559,7 @@ class TelegramBotService:
                     saved_path,
                     caption=f"{result.title[:160]}\n{fmt.label()}",
                     is_audio=fmt.is_audio_only,
-                    progress_cb=lambda pct, sent, tot: _throttled_edit("Uploading to Telegram", pct, sent, tot),
+                    progress_cb=lambda pct, sent, tot: _throttled_edit("Uploading to Telegram", pct, sent, tot, allow_cancel=False),
                 )
                 if tg_resp.get("ok"):
                     if message_id:
@@ -561,6 +580,13 @@ class TelegramBotService:
                 self.edit_message(chat_id, message_id, text)
             else:
                 self.send_message(chat_id, text)
+        except DownloadCancelledError:
+            if saved_path and saved_path.exists():
+                saved_path.unlink(missing_ok=True)
+            if message_id:
+                self.edit_message(chat_id, message_id, "Download cancelled.")
+            else:
+                self.send_message(chat_id, "Download cancelled.")
         except Exception as exc:
             if saved_path and saved_path.exists():
                 saved_path.unlink(missing_ok=True)
@@ -573,6 +599,8 @@ class TelegramBotService:
                 self.edit_message(chat_id, message_id, err_text)
             else:
                 self.send_message(chat_id, err_text)
+        finally:
+            cancel_flag.unlink(missing_ok=True)
 
     def run_polling_forever(self, stop_event: threading.Event | None = None) -> None:
         """Run Telegram long-polling loop (for local dev or VPS without webhook)."""

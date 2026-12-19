@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app.config import settings
-from app.downloader import download_media
+from app.downloader import DownloadCancelledError, download_media
 from app.models import DownloadJob
 from app.security import sign_token
 
@@ -21,6 +21,24 @@ class JobManager:
         self._jobs: dict[str, DownloadJob] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=max_workers)
+        self._cancel_dir = settings.download_dir / ".cancel"
+        self._cancel_dir.mkdir(parents=True, exist_ok=True)
+
+    def _cancel_flag(self, job_id: str) -> Path:
+        return self._cancel_dir / f"{job_id}.cancel"
+
+    def cancel_job(self, job_id: str) -> bool:
+        """Request cancellation of a running/queued job."""
+        self._cancel_dir.mkdir(parents=True, exist_ok=True)
+        self._cancel_flag(job_id).write_text("1", encoding="utf-8")
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job and job.status in {"queued", "downloading", "processing"}:
+                job.status = "cancelled"
+                job.error = "Cancelled by user."
+                job.updated_at = time.time()
+                return True
+        return True
 
     def cleanup_expired_files(self) -> None:
         """Delete downloaded files older than FILE_TTL_SECONDS."""
@@ -99,6 +117,7 @@ class JobManager:
                 self._jobs[job_id].status = "downloading"
                 self._jobs[job_id].updated_at = time.time()
 
+        flag_path = self._cancel_flag(job_id)
         try:
             saved_path: Path = download_media(
                 source_url=source_url,
@@ -110,6 +129,7 @@ class JobManager:
                 headers=headers,
                 output_dir=settings.download_dir,
                 progress_cb=_progress,
+                cancel_check=flag_path.exists,
             )
             size = saved_path.stat().st_size
             token = sign_token({"file": saved_path.name}, settings.app_secret)
@@ -124,12 +144,20 @@ class JobManager:
                 job.total_bytes = size
                 job.download_token = token
                 job.updated_at = time.time()
+        except DownloadCancelledError:
+            with self._lock:
+                job = self._jobs[job_id]
+                job.status = "cancelled"
+                job.error = "Cancelled by user."
+                job.updated_at = time.time()
         except Exception as exc:
             with self._lock:
                 job = self._jobs[job_id]
                 job.status = "error"
                 job.error = str(exc)
                 job.updated_at = time.time()
+        finally:
+            flag_path.unlink(missing_ok=True)
 
     def get_job(self, job_id: str) -> DownloadJob | None:
         with self._lock:
