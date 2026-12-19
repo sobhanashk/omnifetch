@@ -27,7 +27,7 @@ _QUOTED_REL_MEDIA_RE = re.compile(
 )
 
 _PLAYER_EMBED_URL_RE = re.compile(
-    r"""(?:embedUrl|embed_url|iframe_url|playerUrl|player_url|video_iframe)\s*[:=]\s*(['"])((?:https?:)?//[^'"]+|/[^'"]+)\1""",
+    r"""(?:embedUrl|embed_url|iframe_url|playerUrl|player_url|video_iframe|\bSRC)\s*[:=]\s*(['"])((?:https?:)?//[^'"]+|/[^'"]+)\1""",
     re.IGNORECASE,
 )
 
@@ -416,6 +416,12 @@ def extract_deep(
 
     try:
         _crawl(url, referer=None, depth=0)
+        # Fallback: many file-host sites expose /d/<id> (download) and /e/<id> (embed player).
+        if not discovered:
+            parsed_in = urlparse(url)
+            if re.match(r"^/(?:d|f)/([A-Za-z0-9_-]+)$", parsed_in.path):
+                embed_alt = f"{parsed_in.scheme}://{parsed_in.netloc}/e/{parsed_in.path.rsplit('/', 1)[-1]}"
+                _crawl(embed_alt, referer=url, depth=0)
     finally:
         client.close()
 
