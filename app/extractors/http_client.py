@@ -95,6 +95,15 @@ class SmartHttpClient:
                 if self.proxy_url:
                     kwargs["proxies"] = {"http": self.proxy_url, "https": self.proxy_url}
                 resp = self._curl_session.get(url, **kwargs)
+                if int(resp.status_code) == 403:
+                    for alt_profile in ("safari", "edge101"):
+                        try:
+                            alt_resp = curl_requests.get(url, impersonate=alt_profile, **kwargs)
+                            if int(alt_resp.status_code) < 400:
+                                resp = alt_resp
+                                break
+                        except Exception:
+                            pass
                 resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
                 return HttpResponse(
                     url=str(resp.url),

@@ -14,6 +14,11 @@ import httpx
 import yt_dlp
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+try:
+    from curl_cffi import requests as curl_requests  # type: ignore
+except Exception:  # pragma: no cover
+    curl_requests = None
+
 from app.config import settings
 from app.extractors.hls_parser import _parse_attr_list
 from app.extractors.http_client import DEFAULT_USER_AGENT
@@ -49,6 +54,39 @@ def _download_http_stream(
     headers: dict[str, str],
     progress_cb: ProgressCallback | None = None,
 ) -> Path:
+    if curl_requests is not None:
+        try:
+            curl_headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
+            kwargs: dict[str, Any] = {
+                "headers": curl_headers,
+                "timeout": 60,
+                "allow_redirects": True,
+                "stream": True,
+                "impersonate": "chrome",
+            }
+            if settings.proxy_url:
+                kwargs["proxies"] = {"http": settings.proxy_url, "https": settings.proxy_url}
+            resp = curl_requests.get(media_url, **kwargs)
+            if resp.status_code < 400:
+                total_raw = resp.headers.get("content-length")
+                total = int(total_raw) if total_raw and str(total_raw).isdigit() else None
+                downloaded = 0
+                with open(out_path, "wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if progress_cb:
+                            pct = (downloaded * 100.0 / total) if total else 0.0
+                            progress_cb(min(pct, 99.0), downloaded, total, None)
+                if progress_cb:
+                    size = out_path.stat().st_size
+                    progress_cb(100.0, size, size, None)
+                return out_path
+        except Exception:
+            pass
+
     with httpx.Client(timeout=60, follow_redirects=True, proxy=settings.proxy_url) as client:
         with client.stream("GET", media_url, headers=headers) as resp:
             resp.raise_for_status()
