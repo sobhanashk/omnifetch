@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
@@ -406,13 +407,26 @@ def _download_hls_pure_python(
             init_bytes = init_resp.content
 
     def _fetch_seg(item: tuple[int, str, tuple[str, bytes | None] | None, int]) -> tuple[int, bytes]:
-        if cancel_check and cancel_check():
-            raise DownloadCancelledError("Download cancelled by user.")
         idx, seg_url, key_info, seq_num = item
-        with httpx.Client(timeout=30, follow_redirects=True, proxy=settings.proxy_url) as seg_client:
-            r = seg_client.get(seg_url, headers=headers)
-            r.raise_for_status()
-            data = r.content
+        data = b""
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            if cancel_check and cancel_check():
+                raise DownloadCancelledError("Download cancelled by user.")
+            try:
+                with httpx.Client(timeout=30, follow_redirects=True, proxy=settings.proxy_url) as seg_client:
+                    r = seg_client.get(seg_url, headers=headers)
+                    r.raise_for_status()
+                    data = r.content
+                    last_exc = None
+                    break
+            except DownloadCancelledError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(0.8 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
         if key_info:
             key_url, iv_bytes = key_info
             key = key_cache[key_url]
