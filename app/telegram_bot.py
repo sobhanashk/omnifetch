@@ -562,8 +562,11 @@ class TelegramBotService:
         except Exception as exc:
             if saved_path and saved_path.exists():
                 saved_path.unlink(missing_ok=True)
-            fallback = f"{settings.public_base_url}{fmt.proxy_url}&dl=1" if fmt.proxy_url else fmt.url
-            err_text = f"Server download/upload failed: {exc}\n\nTry link (expires in {ttl_hours}h):\n{fallback}"
+            if fmt.protocol == "http":
+                fallback = f"{settings.public_base_url}{fmt.proxy_url}&dl=1" if fmt.proxy_url else fmt.url
+                err_text = f"Server download/upload failed: {exc}\n\nDirect link (expires in {ttl_hours}h):\n{fallback}"
+            else:
+                err_text = f"HLS/stream download failed: {exc}\n\nStream playlist URL:\n{fmt.url}"
             if message_id:
                 self.edit_message(chat_id, message_id, err_text)
             else:
