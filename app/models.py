@@ -35,6 +35,8 @@ class MediaFormat:
         parts: list[str] = []
         if self.is_audio_only:
             parts.append("Audio")
+        elif self.width and self.height:
+            parts.append(f"{min(self.width, self.height)}p")
         elif self.height:
             parts.append(f"{self.height}p")
         elif self.quality and self.quality != "unknown":

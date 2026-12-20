@@ -494,11 +494,12 @@ class TelegramBotService:
 
     @staticmethod
     def _pick_distinct_formats(formats: list[MediaFormat]) -> list[MediaFormat]:
-        """Keep best format per distinct (height, is_audio_only, ext, protocol)."""
-        seen_keys: set[tuple[int | None, bool, str, str]] = set()
+        """Keep best format per distinct resolution/quality, media type, ext, and protocol."""
+        seen_keys: set[tuple[int | str, bool, str, str]] = set()
         distinct: list[MediaFormat] = []
         for fmt in formats:
-            key = (fmt.height, fmt.is_audio_only, fmt.ext, fmt.protocol)
+            q_key: int | str = min(fmt.width, fmt.height) if (fmt.width and fmt.height) else (fmt.height or fmt.quality)
+            key = (q_key, fmt.is_audio_only, fmt.ext, fmt.protocol)
             if key in seen_keys:
                 continue
             seen_keys.add(key)
