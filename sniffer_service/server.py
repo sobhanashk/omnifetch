@@ -147,7 +147,11 @@ def sniff():
                     r_url = req.url
                     low = r_url.lower()
                     if any(ad in low for ad in _AD_DOMAINS):
-                        route.abort()
+                        # Return 200 empty JS so anti-adblock checks pass while blocking ad scripts.
+                        if req.resource_type == "script":
+                            route.fulfill(status=200, content_type="application/javascript", body="window.adsbygoogle=[];")
+                        else:
+                            route.abort()
                         return
                     if req.resource_type in {"image", "font"}:
                         route.abort()
@@ -260,9 +264,9 @@ def sniff():
                 if captured:
                     break
 
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(3000)
 
-            for frame in page.frames:
+            for frame in list(page.frames):
                 debug_frames.append(frame.url)
                 try:
                     srcs = frame.eval_on_selector_all(
@@ -272,6 +276,13 @@ def sniff():
                     for s in srcs:
                         if isinstance(s, str) and s.startswith(("http://", "https://")) and not any(ad in s.lower() for ad in _AD_DOMAINS):
                             captured.setdefault(s, {"ct": "video/mp4", "referer": frame.url or url})
+                    f_html = frame.content().replace("\\/", "/")
+                    for m in _MEDIA_TEXT_RE.finditer(f_html):
+                        cand = m.group(1)
+                        if _is_media_response(cand, 200, "", 0, False):
+                            captured.setdefault(cand, {"ct": "", "referer": frame.url or url})
+                    if debug_mode and "stream" in (frame.url or "").lower():
+                        debug_responses.append({"frame_stream_tail": f_html[-2000:]})
                 except Exception:
                     pass
 
