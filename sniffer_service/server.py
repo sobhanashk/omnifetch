@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import os
+import re
 import socket
 from urllib.parse import urlparse
 
@@ -13,6 +14,10 @@ from playwright.sync_api import sync_playwright
 
 app = Flask(__name__)
 SNIFFER_TOKEN = os.getenv("SNIFFER_TOKEN", "").strip()
+_MEDIA_TEXT_RE = re.compile(
+    r"""(https?://[^\s"'<>\\`]+?\.(?:m3u8|mpd|mp4|webm|mkv|mov)(?:\?[^\s"'<>\\`]*)?)""",
+    re.IGNORECASE,
+)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -156,7 +161,8 @@ def sniff():
                         if is_main:
                             r_host = (urlparse(r_url).hostname or "").lower()
                             if r_host and target_root and not r_host.endswith(target_root) and r_url != url:
-                                route.abort()
+                                # HTTP 204 keeps Chromium on the current page without chrome-error://
+                                route.fulfill(status=204, body="")
                                 return
                     route.continue_()
                 except Exception:
@@ -188,6 +194,20 @@ def sniff():
                             "ct": ct,
                             "referer": response.request.headers.get("referer", url),
                         }
+                    elif status == 200 and any(k in ct for k in ("text/html", "application/json")):
+                        r_host = (urlparse(r_url).hostname or "").lower()
+                        if target_root and r_host.endswith(target_root):
+                            try:
+                                body_txt = response.text()
+                                cleaned_txt = body_txt.replace("\\/", "/")
+                                for m in _MEDIA_TEXT_RE.finditer(cleaned_txt):
+                                    cand = m.group(1)
+                                    if _is_media_response(cand, 200, "", 0, False):
+                                        captured.setdefault(cand, {"ct": "", "referer": r_url})
+                                if debug_mode and "stream" in r_url.lower():
+                                    debug_responses.append({"stream_snippet": cleaned_txt[:600]})
+                            except Exception:
+                                pass
                 except Exception:
                     pass
 
