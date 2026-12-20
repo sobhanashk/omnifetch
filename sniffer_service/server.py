@@ -38,8 +38,28 @@ def _is_public_url(url: str) -> bool:
     return True
 
 
+_AD_DOMAINS = (
+    "livejasmin.com",
+    "vcmdiawe.com",
+    "wpadmngr.com",
+    "tubecup.net",
+    "googlesyndication.com",
+    "doubleclick.net",
+    "googletagmanager.com",
+    "google-analytics.com",
+    "exoclick.com",
+    "juicyads.com",
+    "trafficjunky",
+    "popads.net",
+    "adsterra",
+    "samletfalco.com",
+)
+
+
 def _is_media_response(url: str, status: int, ct: str, cl: int, has_cr: bool) -> bool:
     low = url.lower()
+    if any(ad in low for ad in _AD_DOMAINS):
+        return False
     if any(bad in low for bad in ("preview", "thumb", "sprite", "doubleclick", "googlesyndication", ".jpg", ".png", ".gif", ".webp", ".svg", ".css", ".woff")):
         return False
     path_only = low.split("?", 1)[0]
@@ -111,6 +131,26 @@ def sniff():
                         pass
 
             context.on("page", _close_popup)
+
+            # Block known ad scripts and block ad-hijack top-level redirects away from target site.
+            target_host = (urlparse(url).hostname or "").lower()
+            target_root = ".".join(target_host.split(".")[-2:]) if "." in target_host else target_host
+
+            def _route_filter(route):
+                req = route.request
+                r_url = req.url
+                low = r_url.lower()
+                if any(ad in low for ad in _AD_DOMAINS):
+                    route.abort()
+                    return
+                if req.is_navigation_request() and req.frame == page.main_frame:
+                    r_host = (urlparse(r_url).hostname or "").lower()
+                    if r_host and target_root and not r_host.endswith(target_root) and r_url != url:
+                        route.abort()
+                        return
+                route.continue_()
+
+            context.route("**/*", _route_filter)
 
             def _on_response(response):
                 try:
