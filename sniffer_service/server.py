@@ -205,7 +205,7 @@ def sniff():
                                     if _is_media_response(cand, 200, "", 0, False):
                                         captured.setdefault(cand, {"ct": "", "referer": r_url})
                                 if debug_mode and "stream" in r_url.lower():
-                                    debug_responses.append({"stream_snippet": cleaned_txt[:600]})
+                                    debug_responses.append({"stream_tail": cleaned_txt[-1800:]})
                             except Exception:
                                 pass
                 except Exception:
@@ -225,8 +225,14 @@ def sniff():
                 ".plyr__control--overlaid",
                 "video",
             )
-            for _round in range(2):
+            for _round in range(3):
                 for frame in list(page.frames):
+                    try:
+                        frame.evaluate(
+                            "document.querySelectorAll('video').forEach(v => { try { v.muted = true; v.play(); } catch(e){} })"
+                        )
+                    except Exception:
+                        pass
                     for selector in play_selectors:
                         try:
                             loc = frame.locator(selector).first
@@ -237,13 +243,24 @@ def sniff():
                             pass
                 try:
                     page.mouse.click(640, 360)
-                    page.wait_for_timeout(1500)
+                    page.wait_for_timeout(1800)
                 except Exception:
                     pass
+                for frame in list(page.frames):
+                    try:
+                        srcs = frame.eval_on_selector_all(
+                            "video, video source, source",
+                            "els => els.map(e => e.currentSrc || e.src || e.getAttribute('src') || '').filter(Boolean)",
+                        )
+                        for s in srcs:
+                            if isinstance(s, str) and s.startswith(("http://", "https://")) and not any(ad in s.lower() for ad in _AD_DOMAINS):
+                                captured.setdefault(s, {"ct": "video/mp4", "referer": frame.url or url})
+                    except Exception:
+                        pass
                 if captured:
                     break
 
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(2000)
 
             for frame in page.frames:
                 debug_frames.append(frame.url)
@@ -253,8 +270,8 @@ def sniff():
                         "els => els.map(e => e.currentSrc || e.src || e.getAttribute('src') || '').filter(Boolean)",
                     )
                     for s in srcs:
-                        if isinstance(s, str) and s.startswith(("http://", "https://")):
-                            captured.setdefault(s, {"ct": "", "referer": frame.url or url})
+                        if isinstance(s, str) and s.startswith(("http://", "https://")) and not any(ad in s.lower() for ad in _AD_DOMAINS):
+                            captured.setdefault(s, {"ct": "video/mp4", "referer": frame.url or url})
                 except Exception:
                     pass
 
