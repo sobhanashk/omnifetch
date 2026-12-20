@@ -175,9 +175,9 @@ def _fallback_fxtwitter(url: str, timeout: int, proxy_url: str | None) -> Extrac
                 dim_m = re.search(r"/(\d{3,4})x(\d{3,4})/", vurl)
                 w = int(dim_m.group(1)) if dim_m else None
                 h = int(dim_m.group(2)) if dim_m else None
-                # Twitter vertical videos are e.g. 720x1280; quality label uses shorter/standard height or min dim
-                q_height = min(w, h) if (w and h) else h
-                quality = f"{q_height}p" if q_height else (f"{int(tbr)}kbps" if tbr else ("HLS" if proto == "hls" else "MP4"))
+                # Keep actual pixel width/height (crucial for portrait videos); use min(w, h) only for label.
+                q_label_h = min(w, h) if (w and h) else h
+                quality = f"{q_label_h}p" if q_label_h else (f"{int(tbr)}kbps" if tbr else ("HLS" if proto == "hls" else "MP4"))
                 formats.append(
                     MediaFormat(
                         format_id=f"fxtwitter-{idx}-v{v_idx}",
@@ -185,7 +185,7 @@ def _fallback_fxtwitter(url: str, timeout: int, proxy_url: str | None) -> Extrac
                         ext="mp4",
                         quality=quality,
                         width=w,
-                        height=q_height,
+                        height=h,
                         tbr=tbr,
                         protocol=proto,
                         has_audio=True,
@@ -197,15 +197,15 @@ def _fallback_fxtwitter(url: str, timeout: int, proxy_url: str | None) -> Extrac
                 seen_urls.add(main_url)
                 w = vid.get("width")
                 h = vid.get("height")
-                q_height = min(int(w), int(h)) if (w and h) else (int(h) if h else None)
+                q_label_h = min(int(w), int(h)) if (w and h) else (int(h) if h else None)
                 formats.append(
                     MediaFormat(
                         format_id=f"fxtwitter-{idx}",
                         url=main_url,
                         ext="mp4",
-                        quality=f"{q_height}p" if q_height else "Original",
+                        quality=f"{q_label_h}p" if q_label_h else "Original",
                         width=int(w) if w else None,
-                        height=q_height,
+                        height=int(h) if h else None,
                         protocol="http",
                         has_audio=True,
                         source_engine="fxtwitter-fallback",
@@ -265,15 +265,15 @@ def _fallback_vxtwitter(url: str, timeout: int, proxy_url: str | None) -> Extrac
             size_obj = item.get("size") or {}
             w = size_obj.get("width")
             h = size_obj.get("height")
-            q_height = min(int(w), int(h)) if (w and h) else (int(h) if h else None)
+            q_label_h = min(int(w), int(h)) if (w and h) else (int(h) if h else None)
             formats.append(
                 MediaFormat(
                     format_id=f"vxtwitter-{idx}",
                     url=vurl,
                     ext="mp4",
-                    quality=f"{q_height}p" if q_height else "Original",
+                    quality=f"{q_label_h}p" if q_label_h else "Original",
                     width=int(w) if w else None,
-                    height=q_height,
+                    height=int(h) if h else None,
                     protocol="hls" if ".m3u8" in vurl.lower() else "http",
                     has_audio=True,
                     source_engine="vxtwitter-fallback",

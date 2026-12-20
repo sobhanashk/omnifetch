@@ -20,6 +20,7 @@ from app.config import settings
 from app.downloader import DownloadCancelledError, DownloadTimeoutError, download_media
 from app.extractors.browser_extractor import is_playwright_available
 from app.extractors.pipeline import extract_media
+from app.media_meta import read_video_metadata
 from app.models import ExtractResult, HostOption, MediaFormat
 from app.security import sign_token
 
@@ -245,6 +246,9 @@ class TelegramBotService:
         caption: str,
         is_audio: bool = False,
         progress_cb: Any = None,
+        width: int | None = None,
+        height: int | None = None,
+        duration: float | None = None,
     ) -> dict[str, Any]:
         suffix = file_path.suffix.lower()
         if is_audio:
@@ -254,6 +258,13 @@ class TelegramBotService:
         else:
             method, field = "sendDocument", "document"
 
+        if method == "sendVideo":
+            meta_w, meta_h, meta_dur = read_video_metadata(file_path)
+            # Prefer real dimensions read from the MP4 container (handles rotation matrix accurately).
+            width = meta_w or width
+            height = meta_h or height
+            duration = meta_dur or (int(round(duration)) if duration else None)
+
         total_size = file_path.stat().st_size
         with httpx.Client(timeout=300.0, proxy=settings.proxy_url) as client:
             with open(file_path, "rb") as fh:
@@ -262,6 +273,11 @@ class TelegramBotService:
                 data = {"chat_id": str(chat_id), "caption": caption[:1024]}
                 if method == "sendVideo":
                     data["supports_streaming"] = "true"
+                    if width and height:
+                        data["width"] = str(int(width))
+                        data["height"] = str(int(height))
+                    if duration and duration > 0:
+                        data["duration"] = str(int(round(duration)))
                 resp = client.post(self._api_url(method), data=data, files=files)
                 return resp.json()
 
@@ -667,6 +683,9 @@ class TelegramBotService:
                     progress_cb=lambda pct, sent, tot, spd: _throttled_edit(
                         "Uploading to Telegram", pct, sent, tot, spd, allow_cancel=False
                     ),
+                    width=fmt.width,
+                    height=fmt.height,
+                    duration=result.duration,
                 )
                 if tg_resp.get("ok"):
                     if message_id:
