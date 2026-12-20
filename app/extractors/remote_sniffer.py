@@ -27,7 +27,7 @@ def extract_with_remote_sniffer(url: str, timeout: int = 35) -> ExtractResult | 
         headers["Authorization"] = f"Bearer {settings.remote_sniffer_token}"
 
     try:
-        with httpx.Client(timeout=max(timeout, 35)) as client:
+        with httpx.Client(timeout=max(timeout, 95)) as client:
             resp = client.post(endpoint, json={"url": url, "timeout": timeout}, headers=headers)
             if resp.status_code != 200:
                 return None

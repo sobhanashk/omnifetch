@@ -264,27 +264,38 @@ def sniff():
                 if captured:
                     break
 
-            page.wait_for_timeout(3000)
+            # Poll up to 8s for late-loading player iframes (exits immediately once a stream is captured).
+            for _wait in range(8):
+                if captured:
+                    break
+                page.wait_for_timeout(1000)
+                for frame in list(page.frames):
+                    try:
+                        frame.evaluate(
+                            "document.querySelectorAll('video').forEach(v => { try { v.muted = true; v.play(); } catch(e){} })"
+                        )
+                        srcs = frame.eval_on_selector_all(
+                            "video, video source, source",
+                            "els => els.map(e => e.currentSrc || e.src || e.getAttribute('src') || '').filter(Boolean)",
+                        )
+                        for s in srcs:
+                            if isinstance(s, str) and s.startswith(("http://", "https://")) and not any(ad in s.lower() for ad in _AD_DOMAINS):
+                                captured.setdefault(s, {"ct": "video/mp4", "referer": frame.url or url})
+                        f_html = frame.content().replace("\\/", "/")
+                        for m in _MEDIA_TEXT_RE.finditer(f_html):
+                            cand = m.group(1)
+                            if _is_media_response(cand, 200, "", 0, False):
+                                captured.setdefault(cand, {"ct": "", "referer": frame.url or url})
+                    except Exception:
+                        pass
 
             for frame in list(page.frames):
                 debug_frames.append(frame.url)
-                try:
-                    srcs = frame.eval_on_selector_all(
-                        "video, video source, source",
-                        "els => els.map(e => e.currentSrc || e.src || e.getAttribute('src') || '').filter(Boolean)",
-                    )
-                    for s in srcs:
-                        if isinstance(s, str) and s.startswith(("http://", "https://")) and not any(ad in s.lower() for ad in _AD_DOMAINS):
-                            captured.setdefault(s, {"ct": "video/mp4", "referer": frame.url or url})
-                    f_html = frame.content().replace("\\/", "/")
-                    for m in _MEDIA_TEXT_RE.finditer(f_html):
-                        cand = m.group(1)
-                        if _is_media_response(cand, 200, "", 0, False):
-                            captured.setdefault(cand, {"ct": "", "referer": frame.url or url})
-                    if debug_mode and "stream" in (frame.url or "").lower():
-                        debug_responses.append({"frame_stream_tail": f_html[-2000:]})
-                except Exception:
-                    pass
+                if debug_mode and "stream" in (frame.url or "").lower():
+                    try:
+                        debug_responses.append({"frame_stream_tail": frame.content().replace("\\/", "/")[-2000:]})
+                    except Exception:
+                        pass
 
             cookies = context.cookies()
             cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name") and c.get("value"))

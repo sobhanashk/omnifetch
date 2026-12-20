@@ -129,9 +129,12 @@ def extract_media(
 
     # Merge yt-dlp + deep_result formats cleanly.
     merged = _merge_results(cleaned_url, yt_result, deep_result, engines_tried, warnings)
-    if merged.formats or merged.hosts:
-        if merged.formats:
-            _attach_proxy_urls(merged.formats, merged.title)
+    if merged.formats:
+        _attach_proxy_urls(merged.formats, merged.title)
+        return merged
+    # Only return early for host picker when multiple distinct 3rd-party hosts exist;
+    # otherwise fall through to Stage 3 (remote-sniffer / Playwright).
+    if len(merged.hosts) > 1:
         return merged
 
     # Stage 3a: Remote headless browser sniffer (for shared hosts like cPanel without Chromium).
