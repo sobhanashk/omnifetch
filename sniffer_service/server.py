@@ -134,7 +134,7 @@ _REMOVE_OVERLAYS_JS = """
       const pos = style.position;
       const z = parseInt(style.zIndex || '0', 10);
       if ((pos === 'fixed' || pos === 'absolute') && z >= 999) {
-        if (el.querySelector('video, .plyr, .video-js, .jwplayer, #videq_iframe, .vv-player')) return;
+        if (el.matches('.video-link, [class*="play"], [id*="player"]') || el.querySelector('video, .video-link, .plyr, .video-js, .jwplayer, #videq_iframe, .vv-player')) return;
         const rect = el.getBoundingClientRect();
         if (rect.width >= 200 && rect.height >= 150) {
           const op = parseFloat(style.opacity || '1');
