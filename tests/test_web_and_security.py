@@ -35,6 +35,14 @@ def test_hmac_token_sign_verify_and_tamper():
     assert verify_token(tok, "wrong-secret") is None
 
 
+def test_sanitize_filename_handles_non_ascii_safely():
+    from app.security import sanitize_filename
+
+    assert sanitize_filename("秋千") == "video"
+    assert sanitize_filename("ویدیو تست 720p") == "720p"
+    assert sanitize_filename("My Clip (HD)!") == "My Clip (HD)"
+
+
 def test_passenger_wsgi_exposes_flask_app():
     assert passenger_wsgi.application is not None
 

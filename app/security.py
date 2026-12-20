@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 
-_FILENAME_SAFE_RE = re.compile(r"[^\w.\- ()\[\]]+", re.UNICODE)
+_FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9.\- ()\[\]_]+")
 
 
 def is_ip_public(ip_str: str) -> bool:

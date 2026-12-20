@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 import httpx
 import yt_dlp
@@ -77,8 +77,14 @@ def _build_req_headers(headers: dict[str, str] | None) -> dict[str, str]:
     merged = {"User-Agent": DEFAULT_USER_AGENT}
     if headers:
         for k, v in headers.items():
-            if v:
-                merged[str(k)] = str(v)
+            if not v:
+                continue
+            val = str(v)
+            try:
+                val.encode("latin-1")
+            except UnicodeEncodeError:
+                val = quote(val, safe=":/?#[]@!$&'()*+,;=%-")
+            merged[str(k)] = val
     return merged
 
 
