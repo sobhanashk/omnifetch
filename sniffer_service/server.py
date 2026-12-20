@@ -149,7 +149,7 @@ def sniff():
                     if any(ad in low for ad in _AD_DOMAINS):
                         route.abort()
                         return
-                    if req.resource_type in {"image", "font", "stylesheet"}:
+                    if req.resource_type in {"image", "font"}:
                         route.abort()
                         return
                     if req.is_navigation_request():
@@ -204,8 +204,8 @@ def sniff():
                                     cand = m.group(1)
                                     if _is_media_response(cand, 200, "", 0, False):
                                         captured.setdefault(cand, {"ct": "", "referer": r_url})
-                                if debug_mode and "stream" in r_url.lower():
-                                    debug_responses.append({"stream_tail": cleaned_txt[-1800:]})
+                                if debug_mode and ("stream" in r_url.lower() or "ip129" in r_url.lower()):
+                                    debug_responses.append({"page_url": r_url[:100], "tail": cleaned_txt[-2000:]})
                             except Exception:
                                 pass
                 except Exception:
