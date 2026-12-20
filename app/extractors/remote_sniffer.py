@@ -67,12 +67,15 @@ def extract_with_remote_sniffer(url: str, timeout: int = 35) -> ExtractResult | 
                 except Exception:
                     pass
 
+            fs_raw = item.get("filesize")
+            filesize = int(fs_raw) if isinstance(fs_raw, (int, float)) and fs_raw > 0 else None
             formats.append(
                 MediaFormat(
                     format_id=f"rs-{idx}",
                     url=m_url,
                     ext=ext,
                     quality=str(item.get("quality") or ("HLS" if proto == "hls" else "Sniffed")),
+                    filesize=filesize,
                     protocol=proto,
                     has_audio=True,
                     source_engine="remote-sniffer",
