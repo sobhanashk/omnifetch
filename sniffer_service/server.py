@@ -271,6 +271,13 @@ def sniff():
                 page.wait_for_timeout(1000)
                 for frame in list(page.frames):
                     try:
+                        # Direct DOM click bypasses invisible full-screen ad overlays.
+                        frame.evaluate(
+                            "document.querySelectorAll('.video-link, .plyr__control--overlaid, .vjs-big-play-button').forEach(el => { try { el.click(); } catch(e){} });"
+                        )
+                    except Exception:
+                        pass
+                    try:
                         # Retry clicking .video-link if inner iframe finished binding click handler late.
                         vl = frame.locator(".video-link").first
                         if vl.is_visible(timeout=150):
