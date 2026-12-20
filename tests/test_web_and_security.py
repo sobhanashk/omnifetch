@@ -219,3 +219,44 @@ def test_api_ingest_bookmarklet_and_ssrf_filter(monkeypatch):
     assert data["formats"][0]["url"] == "https://cdn.example/clip.mp4"
     assert data["formats"][0]["headers"]["Cookie"] == "cf_clearance=xyz"
     assert data["formats"][0]["proxy_url"].startswith("/api/proxy?token=")
+
+
+def test_telegram_host_picker_prompts_and_extracts_selected_host(monkeypatch, tmp_path):
+    from app.models import HostOption
+    from app.telegram_bot import TelegramBotService, _SessionCache
+
+    bot = TelegramBotService(token="123:fake")
+    bot._cache = _SessionCache(ttl_seconds=60, cache_dir=tmp_path)
+    edited = []
+    monkeypatch.setattr(bot, "send_message", lambda cid, txt, **kw: {"ok": True, "result": {"message_id": 55}})
+    monkeypatch.setattr(bot, "edit_message", lambda cid, mid, txt, **kw: edited.append((txt, kw)) or {"ok": True})
+
+    page_res = ExtractResult(
+        source_url="https://site.example/watch/1",
+        title="Multi Host Movie",
+        hosts=[
+            HostOption(name="DoodStream (DD)", url="https://dood.re/e/abc", provider="DoodStream", referer="https://site.example/watch/1"),
+            HostOption(name="Streamtape", url="https://streamtape.com/e/xyz", provider="Streamtape", referer="https://site.example/watch/1"),
+        ],
+    )
+    host_res = ExtractResult(
+        source_url="https://dood.re/e/abc",
+        title="Video",
+        formats=[
+            MediaFormat(format_id="d1", url="https://cdn.dood/1080.mp4", height=1080, ext="mp4"),
+            MediaFormat(format_id="d2", url="https://cdn.dood/480.mp4", height=480, ext="mp4"),
+        ],
+    )
+    monkeypatch.setattr(
+        "app.telegram_bot.extract_media",
+        lambda u, **kw: host_res if "dood.re" in u else page_res,
+    )
+
+    bot._handle_message(100, "https://site.example/watch/1")
+    assert "Which host do you want?" in edited[-1][0]
+    first_cb = edited[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    assert first_cb.startswith("ht:")
+
+    bot._handle_callback(100, 55, first_cb)
+    assert "Multiple qualities found (2)" in edited[-1][0]
+    assert "Multi Host Movie" in edited[-1][0]

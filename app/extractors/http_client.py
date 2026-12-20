@@ -177,7 +177,41 @@ class SmartHttpClient:
         referer: str | None = None,
         headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Probe remote media URL using HEAD or tiny Range request."""
+        """Probe remote media URL using tiny Range request (prefers curl_cffi)."""
+        if self._curl_session is not None:
+            try:
+                curl_headers = self._build_headers(referer=referer, extra_headers=headers, include_default_ua=False)
+                curl_headers["Range"] = "bytes=0-0"
+                kwargs: dict[str, Any] = {
+                    "headers": curl_headers,
+                    "timeout": 10,
+                    "allow_redirects": True,
+                }
+                if self.proxy_url:
+                    kwargs["proxies"] = {"http": self.proxy_url, "https": self.proxy_url}
+                resp = self._curl_session.get(url, **kwargs)
+                resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                ct = resp_headers.get("content-type", "").split(";")[0].strip().lower()
+                cl_raw = resp_headers.get("content-length")
+                cr_raw = resp_headers.get("content-range", "")
+                size: int | None = None
+                if "/" in cr_raw:
+                    tail = cr_raw.rsplit("/", 1)[-1].strip()
+                    if tail.isdigit():
+                        size = int(tail)
+                elif cl_raw and cl_raw.isdigit() and int(resp.status_code) == 200:
+                    size = int(cl_raw)
+                if int(resp.status_code) in {200, 206}:
+                    return {
+                        "ok": True,
+                        "status_code": int(resp.status_code),
+                        "url": str(resp.url),
+                        "content_type": ct,
+                        "filesize": size,
+                    }
+            except Exception:
+                pass
+
         req_headers = self._build_headers(referer=referer, extra_headers=headers)
         req_headers["Range"] = "bytes=0-0"
         try:
@@ -186,7 +220,7 @@ class SmartHttpClient:
             ct = resp_headers.get("content-type", "").split(";")[0].strip().lower()
             cl_raw = resp_headers.get("content-length")
             cr_raw = resp_headers.get("content-range", "")
-            size: int | None = None
+            size = None
             if "/" in cr_raw:
                 tail = cr_raw.rsplit("/", 1)[-1].strip()
                 if tail.isdigit():

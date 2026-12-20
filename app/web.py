@@ -239,6 +239,57 @@ def create_app() -> Flask:
         if range_hdr:
             req_headers["Range"] = range_hdr
 
+        resp_headers: dict[str, str] = {}
+        if request.args.get("dl") == "1":
+            ext = sanitize_filename(str(data.get("ext") or "mp4"), fallback="mp4", max_len=10)
+            name = sanitize_filename(str(data.get("title") or "video"), fallback="video", max_len=80)
+            ascii_name = name.encode("ascii", "ignore").decode("ascii").strip(" ._") or "video"
+            resp_headers["Content-Disposition"] = f'attachment; filename="{ascii_name}.{ext}"'
+
+        # Prefer curl_cffi for proxy streaming so Cloudflare/TLS-checked CDNs do not 403.
+        try:
+            from curl_cffi import requests as curl_requests  # type: ignore
+        except Exception:
+            curl_requests = None
+
+        if curl_requests is not None:
+            try:
+                curl_hdrs = {k: v for k, v in req_headers.items() if k.lower() != "user-agent"}
+                kwargs: dict[str, object] = {
+                    "headers": curl_hdrs,
+                    "timeout": 45,
+                    "allow_redirects": True,
+                    "stream": True,
+                    "impersonate": "chrome",
+                }
+                if settings.proxy_url:
+                    kwargs["proxies"] = {"http": settings.proxy_url, "https": settings.proxy_url}
+                c_resp = curl_requests.get(target_url, **kwargs)
+                if c_resp.status_code < 400:
+                    for h in ("content-type", "content-length", "content-range", "accept-ranges"):
+                        val = c_resp.headers.get(h)
+                        if val:
+                            resp_headers[h.title()] = str(val)
+
+                    def _gen_curl() -> Iterator[bytes]:
+                        try:
+                            for chunk in c_resp.iter_content(chunk_size=131072):
+                                if chunk:
+                                    yield chunk
+                        finally:
+                            try:
+                                c_resp.close()
+                            except Exception:
+                                pass
+
+                    return Response(
+                        stream_with_context(_gen_curl()),
+                        status=int(c_resp.status_code),
+                        headers=resp_headers,
+                    )
+            except Exception:
+                pass
+
         client = httpx.Client(timeout=30, follow_redirects=True, proxy=settings.proxy_url)
         stream_ctx = client.stream("GET", target_url, headers=req_headers)
         upstream = stream_ctx.__enter__()
@@ -251,22 +302,16 @@ def create_app() -> Flask:
 
         def _generate() -> Iterator[bytes]:
             try:
-                for chunk in upstream.iter_bytes(chunk_size=65536):
+                for chunk in upstream.iter_bytes(chunk_size=131072):
                     if chunk:
                         yield chunk
             finally:
                 stream_ctx.__exit__(None, None, None)
                 client.close()
 
-        resp_headers: dict[str, str] = {}
         for h in ("content-type", "content-length", "content-range", "accept-ranges"):
             if h in upstream.headers:
                 resp_headers[h.title()] = upstream.headers[h]
-        if request.args.get("dl") == "1":
-            ext = sanitize_filename(str(data.get("ext") or "mp4"), fallback="mp4", max_len=10)
-            name = sanitize_filename(str(data.get("title") or "video"), fallback="video", max_len=80)
-            ascii_name = name.encode("ascii", "ignore").decode("ascii").strip(" ._") or "video"
-            resp_headers["Content-Disposition"] = f'attachment; filename="{ascii_name}.{ext}"'
 
         return Response(
             stream_with_context(_generate()),

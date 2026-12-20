@@ -20,7 +20,7 @@ from app.config import settings
 from app.downloader import DownloadCancelledError, DownloadTimeoutError, download_media
 from app.extractors.browser_extractor import is_playwright_available
 from app.extractors.pipeline import extract_media
-from app.models import ExtractResult, MediaFormat
+from app.models import ExtractResult, HostOption, MediaFormat
 from app.security import sign_token
 
 logger = logging.getLogger(__name__)
@@ -60,6 +60,7 @@ class _SessionCache:
                 "uploader": result.uploader,
                 "warnings": result.warnings,
                 "engines_tried": result.engines_tried,
+                "hosts": [h.to_dict() for h in result.hosts],
                 "formats": [
                     {
                         "format_id": f.format_id,
@@ -117,6 +118,7 @@ class _SessionCache:
                 return None
             raw = payload.get("result") or {}
             formats = [MediaFormat(**f) for f in raw.get("formats", [])]
+            hosts = [HostOption(**h) for h in raw.get("hosts", [])]
             return ExtractResult(
                 source_url=raw.get("source_url", ""),
                 title=raw.get("title", "Video"),
@@ -126,26 +128,47 @@ class _SessionCache:
                 duration=raw.get("duration"),
                 uploader=raw.get("uploader"),
                 formats=formats,
+                hosts=hosts,
                 warnings=raw.get("warnings", []),
                 engines_tried=raw.get("engines_tried", []),
             )
 
 
+def _fmt_speed(bps: float | None) -> str:
+    if not bps or bps <= 0:
+        return ""
+    if bps >= 1024 * 1024:
+        return f" · {bps / (1024 * 1024):.1f} MB/s"
+    if bps >= 1024:
+        return f" · {bps / 1024:.0f} KB/s"
+    return f" · {bps:.0f} B/s"
+
+
 class _ProgressReader:
-    """File wrapper reporting upload bytes read by httpx."""
+    """File wrapper reporting upload bytes and speed read by httpx."""
 
     def __init__(self, fh: Any, total: int, callback: Any) -> None:
         self._fh = fh
         self._total = total
         self._sent = 0
         self._callback = callback
+        self._last_time = time.monotonic()
+        self._last_sent = 0
+        self._speed = 0.0
 
     def read(self, size: int = -1) -> bytes:
         chunk = self._fh.read(size)
         if chunk and self._callback:
             self._sent += len(chunk)
+            now = time.monotonic()
+            dt = now - self._last_time
+            if dt >= 0.5:
+                inst = (self._sent - self._last_sent) / dt
+                self._speed = inst if self._speed == 0.0 else (self._speed * 0.6 + inst * 0.4)
+                self._last_time = now
+                self._last_sent = self._sent
             pct = (self._sent * 100.0 / self._total) if self._total else 0.0
-            self._callback(min(pct, 99.0), self._sent, self._total)
+            self._callback(min(pct, 99.0), self._sent, self._total, self._speed)
         return chunk
 
     def __getattr__(self, name: str) -> Any:
@@ -361,7 +384,7 @@ class TelegramBotService:
                 self.send_message(chat_id, err_text)
             return
 
-        if not result.formats:
+        if not result.formats and not result.hosts:
             err_text = "No downloadable video streams found on this page."
             if result.warnings:
                 err_text += "\n\nNotes:\n- " + "\n- ".join(result.warnings[:3])
@@ -371,15 +394,43 @@ class TelegramBotService:
                 self.send_message(chat_id, err_text)
             return
 
-        choices = self._pick_distinct_formats(result.formats)
+        self._present_extract_result(chat_id, msg_id or 0, result)
+
+    def _present_extract_result(
+        self,
+        chat_id: int,
+        message_id: int,
+        result: ExtractResult,
+        skip_hosts: bool = False,
+    ) -> None:
+        choices = self._pick_distinct_formats(result.formats) if result.formats else []
         result.formats = choices
         sid = self._cache.put(result)
 
-        if len(choices) == 1:
-            self._ask_delivery_mode(chat_id, msg_id or 0, sid, 0, result, choices[0])
+        # If hidden/selectable 3rd-party hosts exist (e.g. DoodStream, Streamtape, Mixdrop), ask user first.
+        if not skip_hosts and result.hosts and (len(result.hosts) > 1 or not choices):
+            buttons: list[list[dict[str, str]]] = []
+            for idx, h in enumerate(result.hosts[:10]):
+                buttons.append([{"text": f"Host: {h.name}", "callback_data": f"ht:{sid}:{idx}"}])
+            if choices:
+                buttons.append([{"text": f"Use Main Page Streams ({len(choices)})", "callback_data": f"mq:{sid}:0"}])
+            summary = (
+                f"{result.title[:120]}\n"
+                f"Found {len(result.hosts)} third-party video host(s) on this page.\n"
+                f"Which host do you want?"
+            )
+            markup = {"inline_keyboard": buttons}
+            if message_id:
+                self.edit_message(chat_id, message_id, summary, reply_markup=markup)
+            else:
+                self.send_message(chat_id, summary, reply_markup=markup)
             return
 
-        buttons: list[list[dict[str, str]]] = []
+        if len(choices) == 1:
+            self._ask_delivery_mode(chat_id, message_id, sid, 0, result, choices[0])
+            return
+
+        buttons = []
         for idx, fmt in enumerate(choices[:8]):
             buttons.append([{"text": fmt.label(), "callback_data": f"dl:{sid}:{idx}"}])
 
@@ -389,8 +440,8 @@ class TelegramBotService:
             f"Multiple qualities found ({len(choices)}). Which quality do you want?"
         )
         markup = {"inline_keyboard": buttons}
-        if msg_id:
-            self.edit_message(chat_id, msg_id, summary, reply_markup=markup)
+        if message_id:
+            self.edit_message(chat_id, message_id, summary, reply_markup=markup)
         else:
             self.send_message(chat_id, summary, reply_markup=markup)
 
@@ -457,7 +508,39 @@ class TelegramBotService:
         idx = int(idx_str)
 
         result = self._cache.get(sid)
-        if not result or idx >= len(result.formats):
+        if not result:
+            self.edit_message(chat_id, message_id, "Session expired. Please send the URL again.")
+            return
+
+        if action == "mq":
+            if not result.formats:
+                self.edit_message(chat_id, message_id, "No direct streams available on main page.")
+                return
+            self._present_extract_result(chat_id, message_id, result, skip_hosts=True)
+            return
+
+        if action == "ht":
+            if idx >= len(result.hosts):
+                self.edit_message(chat_id, message_id, "Host option expired. Please send the URL again.")
+                return
+            host = result.hosts[idx]
+            self.edit_message(chat_id, message_id, f"Extracting from {host.name}...\n{host.url[:90]}")
+            try:
+                hdrs = {"Referer": host.referer} if host.referer else None
+                host_res = extract_media(host.url, deep=True, custom_headers=hdrs)
+                if host_res.title == "Video" and result.title != "Video":
+                    host_res.title = result.title
+            except Exception as exc:
+                self.edit_message(chat_id, message_id, f"Failed to extract from {host.name}: {exc}")
+                return
+            if not host_res.formats:
+                warn = ("\n- " + "\n- ".join(host_res.warnings[:2])) if host_res.warnings else ""
+                self.edit_message(chat_id, message_id, f"No video streams found on {host.name}.{warn}")
+                return
+            self._present_extract_result(chat_id, message_id, host_res, skip_hosts=True)
+            return
+
+        if idx >= len(result.formats):
             self.edit_message(chat_id, message_id, "Session expired. Please send the URL again.")
             return
 
@@ -501,11 +584,11 @@ class TelegramBotService:
         force_link: bool = False,
     ) -> None:
         ttl_hours = max(1, round(settings.file_ttl_seconds / 3600))
-        started_at = time.time()
-        last_progress_at = [started_at]
+        last_progress_at = [time.time()]
         last_update = [0.0]
-        max_download_seconds = 100.0 if settings.telegram_mode == "webhook" else 600.0
-        stall_seconds = 30.0
+        # No hard total time limit while download is actively progressing;
+        # only abort if completely stalled for 90s (allowing 4x smart retries/resumes first).
+        stall_seconds = 90.0
         cancel_id = uuid.uuid4().hex[:10]
         cancel_dir = settings.download_dir / ".cancel"
         cancel_dir.mkdir(parents=True, exist_ok=True)
@@ -515,16 +598,18 @@ class TelegramBotService:
         def _check_abort() -> bool:
             if cancel_flag.exists():
                 return True
-            now = time.time()
-            if now - last_progress_at[0] > stall_seconds:
-                raise DownloadTimeoutError(f"Download stalled (no data for {int(stall_seconds)}s).")
-            if now - started_at > max_download_seconds:
-                raise DownloadTimeoutError(
-                    f"Download exceeded {int(max_download_seconds)}s server webhook limit."
-                )
+            if time.time() - last_progress_at[0] > stall_seconds:
+                raise DownloadTimeoutError(f"Download stalled (no data for {int(stall_seconds)}s after retries).")
             return False
 
-        def _throttled_edit(stage: str, pct: float, done: int, total: int | None, allow_cancel: bool = False) -> None:
+        def _throttled_edit(
+            stage: str,
+            pct: float,
+            done: int,
+            total: int | None,
+            speed_bps: float | None = None,
+            allow_cancel: bool = False,
+        ) -> None:
             last_progress_at[0] = time.time()
             if not message_id:
                 return
@@ -533,11 +618,12 @@ class TelegramBotService:
                 return
             last_update[0] = now
             done_mb = done / (1024 * 1024)
+            spd_str = _fmt_speed(speed_bps)
             if total:
                 tot_mb = total / (1024 * 1024)
-                msg = f"{stage}: {pct:.0f}% ({done_mb:.1f} / {tot_mb:.1f} MB)\n{result.title[:80]}"
+                msg = f"{stage}: {pct:.0f}% ({done_mb:.1f} / {tot_mb:.1f} MB){spd_str}\n{result.title[:80]}"
             else:
-                msg = f"{stage}: {done_mb:.1f} MB\n{result.title[:80]}"
+                msg = f"{stage}: {pct:.0f}% ({done_mb:.1f} MB){spd_str}\n{result.title[:80]}"
             try:
                 self.edit_message(chat_id, message_id, msg, reply_markup=cancel_markup if allow_cancel else None)
             except Exception:
@@ -561,7 +647,7 @@ class TelegramBotService:
                 protocol=fmt.protocol,
                 headers=fmt.headers,
                 output_dir=settings.download_dir,
-                progress_cb=lambda pct, dl, tot, _spd: _throttled_edit("Downloading", pct, dl, tot, allow_cancel=True),
+                progress_cb=lambda pct, dl, tot, spd: _throttled_edit("Downloading", pct, dl, tot, spd, allow_cancel=True),
                 cancel_check=_check_abort,
             )
             size = saved_path.stat().st_size
@@ -578,7 +664,9 @@ class TelegramBotService:
                     saved_path,
                     caption=f"{result.title[:160]}\n{fmt.label()}",
                     is_audio=fmt.is_audio_only,
-                    progress_cb=lambda pct, sent, tot: _throttled_edit("Uploading to Telegram", pct, sent, tot, allow_cancel=False),
+                    progress_cb=lambda pct, sent, tot, spd: _throttled_edit(
+                        "Uploading to Telegram", pct, sent, tot, spd, allow_cancel=False
+                    ),
                 )
                 if tg_resp.get("ok"):
                     if message_id:

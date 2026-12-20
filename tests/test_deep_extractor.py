@@ -68,3 +68,38 @@ def test_deep_extractor_follows_lazy_iframe_unpacks_js_and_expands_hls(monkeypat
     assert "https://media.embed-host/s/480.m3u8" in urls
     assert res.formats[0].height == 1080
     assert res.formats[0].headers.get("Referer") == "https://embed-host.example/e/xyz99"
+
+
+def test_deep_extractor_discovers_hidden_third_party_host_buttons(monkeypatch):
+    class _HostButtonsClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def get(self, url, referer=None, headers=None, timeout=None):
+            return HttpResponse(
+                url=url,
+                status_code=200,
+                content_type="text/html",
+                text="""
+                <html>
+                  <head><title>Hidden Mirrors Page</title></head>
+                  <body>
+                    <button data-url="https://dood.re/e/abc123">DD</button>
+                    <a href="https://streamtape.com/e/xyz789">Streamtape</a>
+                    <li onclick="loadPlayer('https://mixdrop.co/e/m456')">Mixdrop</li>
+                  </body>
+                </html>
+                """,
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(deep_extractor, "SmartHttpClient", _HostButtonsClient)
+    monkeypatch.setattr(deep_extractor, "validate_public_url", lambda u, **kw: (True, ""))
+    res = deep_extractor.extract_deep("https://custom-streaming.example/video/1")
+    assert len(res.hosts) == 3
+    names = [h.name for h in res.hosts]
+    assert any("DoodStream" in n and "DD" in n for n in names)
+    assert any("Streamtape" in n for n in names)
+    assert any("Mixdrop" in n for n in names)

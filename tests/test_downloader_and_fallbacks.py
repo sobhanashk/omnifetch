@@ -119,3 +119,51 @@ def test_parallel_download_cancel_deletes_partial_file(tmp_path, monkeypatch):
             cancel_check=lambda: True,
         )
     assert not out.exists()
+
+
+def test_http_stream_resumes_from_offset_and_refreshes_url_on_error(tmp_path, monkeypatch):
+    from app import downloader
+
+    payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    calls = []
+
+    class _FlakyResp:
+        def __init__(self, status_code: int, data: bytes, total: int | None = None):
+            self.status_code = status_code
+            self._data = data
+            self.headers = {"content-length": str(total if total is not None else len(data))}
+
+        def iter_content(self, chunk_size=262144):
+            if self._data:
+                yield self._data
+
+    class _FlakyCurl:
+        @staticmethod
+        def get(url, headers=None, **kw):
+            calls.append((url, headers.get("Range")))
+            if len(calls) == 1:
+                # Deliver only first 10 bytes then drop early.
+                return _FlakyResp(200, payload[:10], total=len(payload))
+            if len(calls) == 2:
+                # Simulate expired token on first resume retry.
+                return _FlakyResp(403, b"")
+            # After refresh_cb runs, resume cleanly from byte 10!
+            rng = headers["Range"].removeprefix("bytes=").rstrip("-")
+            offset = int(rng)
+            return _FlakyResp(206, payload[offset:])
+
+    monkeypatch.setattr(downloader, "curl_requests", _FlakyCurl)
+    monkeypatch.setattr(downloader, "_probe_range_support", lambda *a, **kw: None)
+    monkeypatch.setattr(downloader, "_sleep_cancelable", lambda *a, **kw: None)
+
+    refreshed = []
+    out = tmp_path / "resumed.mp4"
+    downloader._download_http_stream(
+        "https://cdn.example/old.mp4",
+        out,
+        {},
+        refresh_cb=lambda: refreshed.append(1) or ("https://cdn.example/fresh.mp4", {}),
+    )
+    assert out.read_bytes() == payload
+    assert len(refreshed) == 1
+    assert calls[-1] == ("https://cdn.example/fresh.mp4", "bytes=10-")

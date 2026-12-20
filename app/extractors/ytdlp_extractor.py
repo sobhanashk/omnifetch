@@ -157,44 +157,59 @@ def _fallback_fxtwitter(url: str, timeout: int, proxy_url: str | None) -> Extrac
         if not videos:
             return None
         formats: list[MediaFormat] = []
+        seen_urls: set[str] = set()
         thumb = None
         duration = None
         for idx, vid in enumerate(videos, start=1):
             thumb = thumb or vid.get("thumbnail_url")
             duration = duration or vid.get("duration")
-            if vid.get("url"):
-                formats.append(
-                    MediaFormat(
-                        format_id=f"fxtwitter-{idx}",
-                        url=str(vid["url"]),
-                        ext="mp4",
-                        quality="Original",
-                        width=vid.get("width"),
-                        height=vid.get("height"),
-                        protocol="http",
-                        has_audio=True,
-                        source_engine="fxtwitter-fallback",
-                        note="X.com video via FxTwitter",
-                    )
-                )
             for v_idx, variant in enumerate(vid.get("variants") or [], start=1):
-                vurl = variant.get("url")
-                if not vurl:
+                vurl = str(variant.get("url") or "").strip()
+                if not vurl or vurl in seen_urls:
                     continue
+                seen_urls.add(vurl)
                 ctype = str(variant.get("content_type", "")).lower()
                 proto = "hls" if "mpegurl" in ctype or ".m3u8" in vurl.lower() else "http"
                 bitrate = variant.get("bitrate")
                 tbr = round(bitrate / 1000.0, 1) if isinstance(bitrate, (int, float)) else None
+                dim_m = re.search(r"/(\d{3,4})x(\d{3,4})/", vurl)
+                w = int(dim_m.group(1)) if dim_m else None
+                h = int(dim_m.group(2)) if dim_m else None
+                # Twitter vertical videos are e.g. 720x1280; quality label uses shorter/standard height or min dim
+                q_height = min(w, h) if (w and h) else h
+                quality = f"{q_height}p" if q_height else (f"{int(tbr)}kbps" if tbr else ("HLS" if proto == "hls" else "MP4"))
                 formats.append(
                     MediaFormat(
                         format_id=f"fxtwitter-{idx}-v{v_idx}",
-                        url=str(vurl),
+                        url=vurl,
                         ext="mp4",
-                        quality=f"{int(tbr)}kbps" if tbr else ("HLS" if proto == "hls" else "MP4"),
+                        quality=quality,
+                        width=w,
+                        height=q_height,
                         tbr=tbr,
                         protocol=proto,
                         has_audio=True,
                         source_engine="fxtwitter-fallback",
+                    )
+                )
+            main_url = str(vid.get("url") or "").strip()
+            if main_url and main_url not in seen_urls:
+                seen_urls.add(main_url)
+                w = vid.get("width")
+                h = vid.get("height")
+                q_height = min(int(w), int(h)) if (w and h) else (int(h) if h else None)
+                formats.append(
+                    MediaFormat(
+                        format_id=f"fxtwitter-{idx}",
+                        url=main_url,
+                        ext="mp4",
+                        quality=f"{q_height}p" if q_height else "Original",
+                        width=int(w) if w else None,
+                        height=q_height,
+                        protocol="http",
+                        has_audio=True,
+                        source_engine="fxtwitter-fallback",
+                        note="X.com video via FxTwitter",
                     )
                 )
         if not formats:
@@ -211,6 +226,74 @@ def _fallback_fxtwitter(url: str, timeout: int, proxy_url: str | None) -> Extrac
             uploader=f"@{author}",
             formats=sorted(formats, key=lambda f: f.score(), reverse=True),
             engines_tried=["fxtwitter-fallback"],
+        )
+    except Exception:
+        return None
+    finally:
+        client.close()
+
+
+def _fallback_vxtwitter(url: str, timeout: int, proxy_url: str | None) -> ExtractResult | None:
+    """Secondary fallback for X.com / Twitter via public VxTwitter API."""
+    m = _X_STATUS_RE.match(url.strip())
+    if not m:
+        return None
+    user, status_id = m.groups()
+    api_url = f"https://api.vxtwitter.com/{user}/status/{status_id}"
+    client = SmartHttpClient(timeout=timeout, proxy_url=proxy_url)
+    try:
+        resp = client.get(api_url)
+        if resp.status_code != 200:
+            return None
+        import json
+
+        data = json.loads(resp.text)
+        media_items = data.get("media_extended") or []
+        formats: list[MediaFormat] = []
+        thumb = None
+        duration = None
+        for idx, item in enumerate(media_items, start=1):
+            if str(item.get("type", "")).lower() not in {"video", "gif"}:
+                continue
+            vurl = str(item.get("url") or "").strip()
+            if not vurl:
+                continue
+            thumb = thumb or item.get("thumbnail_url")
+            dur_ms = item.get("duration_millis")
+            if dur_ms and not duration:
+                duration = float(dur_ms) / 1000.0
+            size_obj = item.get("size") or {}
+            w = size_obj.get("width")
+            h = size_obj.get("height")
+            q_height = min(int(w), int(h)) if (w and h) else (int(h) if h else None)
+            formats.append(
+                MediaFormat(
+                    format_id=f"vxtwitter-{idx}",
+                    url=vurl,
+                    ext="mp4",
+                    quality=f"{q_height}p" if q_height else "Original",
+                    width=int(w) if w else None,
+                    height=q_height,
+                    protocol="hls" if ".m3u8" in vurl.lower() else "http",
+                    has_audio=True,
+                    source_engine="vxtwitter-fallback",
+                    note="X.com video via VxTwitter",
+                )
+            )
+        if not formats:
+            return None
+        author = data.get("user_screen_name") or user
+        title = (data.get("text") or f"X post by @{author}")[:120]
+        return ExtractResult(
+            source_url=url,
+            title=title,
+            platform="x",
+            extractor="vxtwitter-fallback",
+            thumbnail=thumb,
+            duration=duration,
+            uploader=f"@{author}",
+            formats=formats,
+            engines_tried=["vxtwitter-fallback"],
         )
     except Exception:
         return None
@@ -336,16 +419,17 @@ def extract_with_ytdlp(
                 ),
                 extractor_key,
             )
-    except Exception as exc:
+    except Exception:
         platform = _classify_platform(url)
         if platform == "x":
             fx = _fallback_fxtwitter(url, timeout=timeout, proxy_url=proxy_url)
             if fx:
-                fx.warnings.append(f"yt-dlp fallback used ({exc})")
                 return fx, "fxtwitter"
+            vx = _fallback_vxtwitter(url, timeout=timeout, proxy_url=proxy_url)
+            if vx:
+                return vx, "vxtwitter"
         elif platform == "reddit":
             rj = _fallback_reddit_json(url, timeout=timeout, proxy_url=proxy_url)
             if rj:
-                rj.warnings.append(f"yt-dlp fallback used ({exc})")
                 return rj, "reddit-json"
         return None, ""

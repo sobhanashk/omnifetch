@@ -129,8 +129,9 @@ def extract_media(
 
     # Merge yt-dlp + deep_result formats cleanly.
     merged = _merge_results(cleaned_url, yt_result, deep_result, engines_tried, warnings)
-    if merged.formats:
-        _attach_proxy_urls(merged.formats, merged.title)
+    if merged.formats or merged.hosts:
+        if merged.formats:
+            _attach_proxy_urls(merged.formats, merged.title)
         return merged
 
     # Stage 3a: Remote headless browser sniffer (for shared hosts like cPanel without Chromium).
@@ -196,6 +197,7 @@ def _merge_results(
             by_url[fmt.url] = fmt
 
     title = primary.title if primary.title and primary.title != "Video" else secondary.title
+    hosts_by_url = {h.url: h for h in [*primary.hosts, *secondary.hosts]}
     return ExtractResult(
         source_url=source_url,
         title=title,
@@ -205,6 +207,7 @@ def _merge_results(
         duration=primary.duration or secondary.duration,
         uploader=primary.uploader or secondary.uploader,
         formats=sorted(by_url.values(), key=lambda f: f.score(), reverse=True),
+        hosts=list(hosts_by_url.values()),
         warnings=warnings,
         engines_tried=engines_tried,
     )

@@ -68,6 +68,19 @@ class MediaFormat:
 
 
 @dataclass
+class HostOption:
+    """Represents a clickable third-party video host/mirror discovered on a page."""
+
+    name: str
+    url: str
+    provider: str = "embed"
+    referer: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class ExtractResult:
     """Normalized extraction result returned across all extractors."""
 
@@ -79,6 +92,7 @@ class ExtractResult:
     duration: float | None = None
     uploader: str | None = None
     formats: list[MediaFormat] = field(default_factory=list)
+    hosts: list[HostOption] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     engines_tried: list[str] = field(default_factory=list)
 
@@ -92,6 +106,7 @@ class ExtractResult:
             "duration": self.duration,
             "uploader": self.uploader,
             "formats": [f.to_dict() for f in self.formats],
+            "hosts": [h.to_dict() for h in self.hosts],
             "warnings": self.warnings,
             "engines_tried": self.engines_tried,
         }

@@ -1,4 +1,4 @@
-"""Media downloader supporting direct HTTP, yt-dlp merging, ffmpeg HLS/DASH, and pure-Python AES-128 HLS."""
+"""Media downloader with 6-connection Range resume, 4x retry/refresh, curl_cffi HLS, and live speed."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from app.security import sanitize_filename, validate_public_url
 
 ProgressCallback = Callable[[float, int, int | None, float | None], None]
 CancelCheck = Callable[[], bool]
+RefreshCallback = Callable[[], tuple[str, dict[str, str]] | None]
 
 
 class DownloadCancelledError(RuntimeError):
@@ -36,7 +37,29 @@ class DownloadCancelledError(RuntimeError):
 
 
 class DownloadTimeoutError(RuntimeError):
-    """Raised when a download stalls or exceeds allowed server duration."""
+    """Raised when a download stalls after all retries."""
+
+
+class _SpeedTracker:
+    """Thread-safe rolling byte/sec speed estimator."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last_time = time.monotonic()
+        self._last_bytes = 0
+        self._speed = 0.0
+
+    def update(self, total_downloaded: int) -> float:
+        now = time.monotonic()
+        with self._lock:
+            dt = now - self._last_time
+            if dt >= 0.5:
+                db = max(0, total_downloaded - self._last_bytes)
+                inst = db / dt
+                self._speed = inst if self._speed == 0.0 else (self._speed * 0.6 + inst * 0.4)
+                self._last_time = now
+                self._last_bytes = total_downloaded
+            return self._speed
 
 
 def _make_unique_path(directory: Path, stem: str, ext: str) -> Path:
@@ -57,6 +80,46 @@ def _build_req_headers(headers: dict[str, str] | None) -> dict[str, str]:
             if v:
                 merged[str(k)] = str(v)
     return merged
+
+
+def _sleep_cancelable(seconds: float, cancel_check: CancelCheck | None) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cancel_check and cancel_check():
+            raise DownloadCancelledError("Download cancelled by user.")
+        time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+
+
+def _make_default_refresher(source_url: str, format_id: str, protocol: str) -> RefreshCallback:
+    """Build a callback that re-extracts source_url when a signed link/cookie expires mid-download."""
+    lock = threading.Lock()
+    last_refresh = [0.0]
+    cached: list[tuple[str, dict[str, str]] | None] = [None]
+
+    def _refresh() -> tuple[str, dict[str, str]] | None:
+        with lock:
+            now = time.monotonic()
+            # Reuse fresh URL if another parallel worker just refreshed within 15s.
+            if cached[0] and (now - last_refresh[0]) < 15.0:
+                return cached[0]
+            try:
+                from app.extractors.pipeline import extract_media
+
+                res = extract_media(source_url, deep=True)
+                match = next((f for f in res.formats if f.format_id == format_id), None)
+                if not match:
+                    match = next((f for f in res.formats if f.protocol == protocol), None)
+                if not match and res.formats:
+                    match = res.formats[0]
+                if match:
+                    cached[0] = (match.url, _build_req_headers(match.headers))
+                    last_refresh[0] = now
+                    return cached[0]
+            except Exception:
+                return None
+        return None
+
+    return _refresh
 
 
 def _probe_range_support(media_url: str, headers: dict[str, str]) -> int | None:
@@ -99,8 +162,9 @@ def _download_http_parallel(
     workers: int = 6,
     progress_cb: ProgressCallback | None = None,
     cancel_check: CancelCheck | None = None,
+    refresh_cb: RefreshCallback | None = None,
 ) -> Path:
-    """Download file using parallel HTTP Range requests into pre-allocated file."""
+    """Download file using 6 parallel HTTP Range workers with 4x resume retries and URL refresh."""
     part_size = (total_size + workers - 1) // workers
     ranges: list[tuple[int, int]] = []
     for i in range(workers):
@@ -110,70 +174,104 @@ def _download_http_parallel(
         end = min(total_size - 1, start + part_size - 1)
         ranges.append((start, end))
 
-    # Pre-allocate output file size on disk.
     with open(out_path, "wb") as fh:
         fh.seek(total_size - 1)
         fh.write(b"\0")
 
-    write_lock = threading.Lock()
+    state_lock = threading.Lock()
     downloaded_counter = [0]
+    speed_tracker = _SpeedTracker()
+    shared_target: list[Any] = [media_url, dict(headers)]
 
     def _fetch_range(byte_range: tuple[int, int]) -> None:
-        if cancel_check and cancel_check():
-            raise DownloadCancelledError("Download cancelled by user.")
         start, end = byte_range
         pos = start
-        req_headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
-        req_headers["Range"] = f"bytes={start}-{end}"
+        max_retries = 4
 
-        if curl_requests is not None:
-            kwargs: dict[str, Any] = {
-                "headers": req_headers,
-                "timeout": 90,
-                "allow_redirects": True,
-                "stream": True,
-                "impersonate": "chrome",
-            }
-            if settings.proxy_url:
-                kwargs["proxies"] = {"http": settings.proxy_url, "https": settings.proxy_url}
-            resp = curl_requests.get(media_url, **kwargs)
-            if resp.status_code not in {200, 206}:
-                raise RuntimeError(f"Range HTTP {resp.status_code}")
-            chunk_iter = resp.iter_content(chunk_size=262144)
-            with open(out_path, "r+b") as fh:
-                for chunk in chunk_iter:
-                    if cancel_check and cancel_check():
-                        raise DownloadCancelledError("Download cancelled by user.")
-                    if not chunk:
-                        continue
-                    with write_lock:
-                        fh.seek(pos)
-                        fh.write(chunk)
-                        pos += len(chunk)
-                        downloaded_counter[0] += len(chunk)
-                        cur = downloaded_counter[0]
-                    if progress_cb:
-                        progress_cb(min(cur * 100.0 / total_size, 99.0), cur, total_size, None)
-            return
+        for attempt in range(max_retries + 1):
+            if cancel_check and cancel_check():
+                raise DownloadCancelledError("Download cancelled by user.")
+            if pos > end:
+                return
 
-        with httpx.Client(timeout=90, follow_redirects=True, proxy=settings.proxy_url) as client:
-            with client.stream("GET", media_url, headers={**headers, "Range": f"bytes={start}-{end}"}) as resp:
-                if resp.status_code not in {200, 206}:
-                    raise RuntimeError(f"Range HTTP {resp.status_code}")
-                with open(out_path, "r+b") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=262144):
-                        if cancel_check and cancel_check():
-                            raise DownloadCancelledError("Download cancelled by user.")
-                        if not chunk:
-                            continue
-                        with write_lock:
-                            fh.seek(pos)
-                            fh.write(chunk)
-                            pos += len(chunk)
-                            downloaded_counter[0] += len(chunk)
-                            cur = downloaded_counter[0]
-                        if progress_cb:
-                            progress_cb(min(cur * 100.0 / total_size, 99.0), cur, total_size, None)
+            with state_lock:
+                cur_url, cur_headers = shared_target[0], dict(shared_target[1])
+
+            try:
+                if curl_requests is not None:
+                    req_headers = {k: v for k, v in cur_headers.items() if k.lower() != "user-agent"}
+                    req_headers["Range"] = f"bytes={pos}-{end}"
+                    kwargs: dict[str, Any] = {
+                        "headers": req_headers,
+                        "timeout": 45,
+                        "allow_redirects": True,
+                        "stream": True,
+                        "impersonate": "chrome",
+                    }
+                    if settings.proxy_url:
+                        kwargs["proxies"] = {"http": settings.proxy_url, "https": settings.proxy_url}
+                    resp = curl_requests.get(cur_url, **kwargs)
+                    if resp.status_code not in {200, 206}:
+                        raise RuntimeError(f"Range HTTP {resp.status_code}")
+                    with open(out_path, "r+b") as fh:
+                        for chunk in resp.iter_content(chunk_size=262144):
+                            if cancel_check and cancel_check():
+                                raise DownloadCancelledError("Download cancelled by user.")
+                            if not chunk:
+                                continue
+                            remaining = (end - pos) + 1
+                            if remaining <= 0:
+                                break
+                            piece = chunk[:remaining]
+                            with state_lock:
+                                fh.seek(pos)
+                                fh.write(piece)
+                                pos += len(piece)
+                                downloaded_counter[0] += len(piece)
+                                cur = downloaded_counter[0]
+                            spd = speed_tracker.update(cur)
+                            if progress_cb:
+                                progress_cb(min(cur * 100.0 / total_size, 99.0), cur, total_size, spd)
+                else:
+                    with httpx.Client(timeout=45, follow_redirects=True, proxy=settings.proxy_url) as client:
+                        with client.stream("GET", cur_url, headers={**cur_headers, "Range": f"bytes={pos}-{end}"}) as resp:
+                            if resp.status_code not in {200, 206}:
+                                raise RuntimeError(f"Range HTTP {resp.status_code}")
+                            with open(out_path, "r+b") as fh:
+                                for chunk in resp.iter_bytes(chunk_size=262144):
+                                    if cancel_check and cancel_check():
+                                        raise DownloadCancelledError("Download cancelled by user.")
+                                    if not chunk:
+                                        continue
+                                    remaining = (end - pos) + 1
+                                    if remaining <= 0:
+                                        break
+                                    piece = chunk[:remaining]
+                                    with state_lock:
+                                        fh.seek(pos)
+                                        fh.write(piece)
+                                        pos += len(piece)
+                                        downloaded_counter[0] += len(piece)
+                                        cur = downloaded_counter[0]
+                                    spd = speed_tracker.update(cur)
+                                    if progress_cb:
+                                        progress_cb(min(cur * 100.0 / total_size, 99.0), cur, total_size, spd)
+
+                if pos > end:
+                    return
+                raise RuntimeError("Incomplete range stream (connection dropped early).")
+            except (DownloadCancelledError, DownloadTimeoutError):
+                raise
+            except Exception:
+                if attempt >= max_retries:
+                    raise
+                # Refresh signed URL/cookies on 2nd+ retry in case token expired.
+                if attempt >= 1 and refresh_cb:
+                    refreshed = refresh_cb()
+                    if refreshed:
+                        with state_lock:
+                            shared_target[0], shared_target[1] = refreshed
+                _sleep_cancelable(2.0 * (attempt + 1), cancel_check)
 
     try:
         with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
@@ -184,7 +282,7 @@ def _download_http_parallel(
 
     if progress_cb:
         size = out_path.stat().st_size
-        progress_cb(100.0, size, size, None)
+        progress_cb(100.0, size, size, speed_tracker.update(size))
     return out_path
 
 
@@ -194,6 +292,7 @@ def _download_http_stream(
     headers: dict[str, str],
     progress_cb: ProgressCallback | None = None,
     cancel_check: CancelCheck | None = None,
+    refresh_cb: RefreshCallback | None = None,
 ) -> Path:
     total_size = _probe_range_support(media_url, headers)
     if total_size and total_size >= 1024 * 1024:
@@ -206,75 +305,108 @@ def _download_http_stream(
                 workers=6,
                 progress_cb=progress_cb,
                 cancel_check=cancel_check,
+                refresh_cb=refresh_cb,
             )
-        except DownloadCancelledError:
+        except (DownloadCancelledError, DownloadTimeoutError):
             out_path.unlink(missing_ok=True)
             raise
         except Exception:
             out_path.unlink(missing_ok=True)
 
-    if curl_requests is not None:
-        try:
-            curl_headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
-            kwargs: dict[str, Any] = {
-                "headers": curl_headers,
-                "timeout": 60,
-                "allow_redirects": True,
-                "stream": True,
-                "impersonate": "chrome",
-            }
-            if settings.proxy_url:
-                kwargs["proxies"] = {"http": settings.proxy_url, "https": settings.proxy_url}
-            resp = curl_requests.get(media_url, **kwargs)
-            if resp.status_code < 400:
-                total_raw = resp.headers.get("content-length")
-                total = int(total_raw) if total_raw and str(total_raw).isdigit() else None
-                downloaded = 0
-                with open(out_path, "wb") as fh:
-                    for chunk in resp.iter_content(chunk_size=262144):
-                        if cancel_check and cancel_check():
-                            raise DownloadCancelledError("Download cancelled by user.")
-                        if not chunk:
-                            continue
-                        fh.write(chunk)
-                        downloaded += len(chunk)
-                        if progress_cb:
-                            pct = (downloaded * 100.0 / total) if total else 0.0
-                            progress_cb(min(pct, 99.0), downloaded, total, None)
-                if progress_cb:
-                    size = out_path.stat().st_size
-                    progress_cb(100.0, size, size, None)
-                return out_path
-        except DownloadCancelledError:
-            out_path.unlink(missing_ok=True)
-            raise
-        except Exception:
-            pass
+    # Single-stream with Range resume (4 retries + optional URL refresh).
+    speed_tracker = _SpeedTracker()
+    cur_url = media_url
+    cur_headers = dict(headers)
+    downloaded = 0
+    total = total_size
+    max_retries = 4
 
     try:
-        with httpx.Client(timeout=60, follow_redirects=True, proxy=settings.proxy_url) as client:
-            with client.stream("GET", media_url, headers=headers) as resp:
-                resp.raise_for_status()
-                total_raw = resp.headers.get("content-length")
-                total = int(total_raw) if total_raw and total_raw.isdigit() else None
-                downloaded = 0
-                with open(out_path, "wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=262144):
-                        if cancel_check and cancel_check():
-                            raise DownloadCancelledError("Download cancelled by user.")
-                        if not chunk:
-                            continue
-                        fh.write(chunk)
-                        downloaded += len(chunk)
-                        if progress_cb:
-                            pct = (downloaded * 100.0 / total) if total else 0.0
-                            progress_cb(min(pct, 99.0), downloaded, total, None)
+        for attempt in range(max_retries + 1):
+            if cancel_check and cancel_check():
+                raise DownloadCancelledError("Download cancelled by user.")
+            req_headers = dict(cur_headers)
+            if downloaded > 0:
+                req_headers["Range"] = f"bytes={downloaded}-"
+
+            try:
+                if curl_requests is not None:
+                    curl_hdrs = {k: v for k, v in req_headers.items() if k.lower() != "user-agent"}
+                    kwargs: dict[str, Any] = {
+                        "headers": curl_hdrs,
+                        "timeout": 45,
+                        "allow_redirects": True,
+                        "stream": True,
+                        "impersonate": "chrome",
+                    }
+                    if settings.proxy_url:
+                        kwargs["proxies"] = {"http": settings.proxy_url, "https": settings.proxy_url}
+                    resp = curl_requests.get(cur_url, **kwargs)
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"HTTP {resp.status_code}")
+                    resumed = downloaded > 0 and resp.status_code == 206
+                    mode = "ab" if resumed else "wb"
+                    if not resumed:
+                        downloaded = 0
+                        cl = resp.headers.get("content-length")
+                        if cl and str(cl).isdigit():
+                            total = int(cl)
+                    with open(out_path, mode) as fh:
+                        for chunk in resp.iter_content(chunk_size=262144):
+                            if cancel_check and cancel_check():
+                                raise DownloadCancelledError("Download cancelled by user.")
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            downloaded += len(chunk)
+                            spd = speed_tracker.update(downloaded)
+                            if progress_cb:
+                                pct = (downloaded * 100.0 / total) if total else 0.0
+                                progress_cb(min(pct, 99.0), downloaded, total, spd)
+                else:
+                    with httpx.Client(timeout=45, follow_redirects=True, proxy=settings.proxy_url) as client:
+                        with client.stream("GET", cur_url, headers=req_headers) as resp:
+                            resp.raise_for_status()
+                            resumed = downloaded > 0 and resp.status_code == 206
+                            mode = "ab" if resumed else "wb"
+                            if not resumed:
+                                downloaded = 0
+                                cl = resp.headers.get("content-length")
+                                if cl and cl.isdigit():
+                                    total = int(cl)
+                            with open(out_path, mode) as fh:
+                                for chunk in resp.iter_bytes(chunk_size=262144):
+                                    if cancel_check and cancel_check():
+                                        raise DownloadCancelledError("Download cancelled by user.")
+                                    if not chunk:
+                                        continue
+                                    fh.write(chunk)
+                                    downloaded += len(chunk)
+                                    spd = speed_tracker.update(downloaded)
+                                    if progress_cb:
+                                        pct = (downloaded * 100.0 / total) if total else 0.0
+                                        progress_cb(min(pct, 99.0), downloaded, total, spd)
+
+                if total and downloaded < total:
+                    raise RuntimeError(f"Stream ended early ({downloaded}/{total} bytes).")
+                break
+            except (DownloadCancelledError, DownloadTimeoutError):
+                raise
+            except Exception:
+                if attempt >= max_retries:
+                    raise
+                if attempt >= 1 and refresh_cb:
+                    refreshed = refresh_cb()
+                    if refreshed:
+                        cur_url, cur_headers = refreshed
+                _sleep_cancelable(2.0 * (attempt + 1), cancel_check)
     except (DownloadCancelledError, DownloadTimeoutError):
         out_path.unlink(missing_ok=True)
         raise
+
     if progress_cb:
         size = out_path.stat().st_size
-        progress_cb(100.0, size, size, None)
+        progress_cb(100.0, size, size, speed_tracker.update(size))
     return out_path
 
 
@@ -305,7 +437,6 @@ def _download_hls_ffmpeg(
         progress_cb(15.0, 0, None, None)
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-        # Retry without aac_adtstoasc for non-AAC audio streams (e.g., MP3/Opus).
         cmd_retry = [c for c in cmd if c not in {"-bsf:a", "aac_adtstoasc"}]
         proc = subprocess.run(cmd_retry, capture_output=True, text=True, timeout=600)
         if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
@@ -327,121 +458,178 @@ def _decrypt_aes128(data: bytes, key: bytes, iv: bytes) -> bytes:
     return plain
 
 
+def _fetch_bytes_smart(url: str, headers: dict[str, str], timeout: int = 30) -> tuple[str, bytes, str]:
+    """Fetch URL bytes preferring curl_cffi Chrome impersonation with httpx fallback."""
+    if curl_requests is not None:
+        curl_hdrs = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
+        kwargs: dict[str, Any] = {
+            "headers": curl_hdrs,
+            "timeout": timeout,
+            "allow_redirects": True,
+            "impersonate": "chrome",
+        }
+        if settings.proxy_url:
+            kwargs["proxies"] = {"http": settings.proxy_url, "https": settings.proxy_url}
+        resp = curl_requests.get(url, **kwargs)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        return str(resp.url), resp.content, resp.text or ""
+
+    with httpx.Client(timeout=timeout, follow_redirects=True, proxy=settings.proxy_url) as client:
+        r = client.get(url, headers=headers)
+        r.raise_for_status()
+        return str(r.url), r.content, r.text
+
+
+def _parse_hls_media_playlist(
+    media_url: str,
+    headers: dict[str, str],
+) -> tuple[list[tuple[str, tuple[str, bytes | None] | None, int]], dict[str, bytes], bytes]:
+    """Resolve HLS master->media playlist, AES keys, and optional fMP4 init segment."""
+    playlist_url, _, text = _fetch_bytes_smart(media_url, headers, timeout=30)
+
+    if "#EXT-X-STREAM-INF" in text:
+        best_bw = -1
+        best_uri = ""
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        for i, line in enumerate(lines):
+            if line.startswith("#EXT-X-STREAM-INF:") and i + 1 < len(lines):
+                attrs = _parse_attr_list(line.split(":", 1)[1])
+                bw = int(attrs.get("BANDWIDTH", "0") or 0)
+                nxt = lines[i + 1]
+                if not nxt.startswith("#") and bw >= best_bw:
+                    best_bw = bw
+                    best_uri = urljoin(playlist_url, nxt)
+        if not best_uri:
+            raise RuntimeError("No stream found in HLS master playlist.")
+        playlist_url, _, text = _fetch_bytes_smart(best_uri, headers, timeout=30)
+
+    segments: list[tuple[str, tuple[str, bytes | None] | None, int]] = []
+    current_key: tuple[str, bytes | None] | None = None
+    media_seq = 0
+    init_uri: str | None = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            val = line.split(":", 1)[1].strip()
+            if val.isdigit():
+                media_seq = int(val)
+        elif line.startswith("#EXT-X-MAP:"):
+            attrs = _parse_attr_list(line.split(":", 1)[1])
+            if attrs.get("URI"):
+                init_uri = urljoin(playlist_url, attrs["URI"])
+        elif line.startswith("#EXT-X-KEY:"):
+            attrs = _parse_attr_list(line.split(":", 1)[1])
+            method = attrs.get("METHOD", "NONE").upper()
+            if method == "NONE":
+                current_key = None
+            elif method == "AES-128" and attrs.get("URI"):
+                key_url = urljoin(playlist_url, attrs["URI"])
+                iv_bytes: bytes | None = None
+                if attrs.get("IV"):
+                    iv_hex = attrs["IV"].lower().removeprefix("0x").zfill(32)
+                    iv_bytes = bytes.fromhex(iv_hex)
+                current_key = (key_url, iv_bytes)
+        elif not line.startswith("#"):
+            seg_url = urljoin(playlist_url, line)
+            segments.append((seg_url, current_key, media_seq + len(segments)))
+
+    if not segments:
+        raise RuntimeError("HLS playlist contains no downloadable segments.")
+
+    key_cache: dict[str, bytes] = {}
+    for _, key_info, _ in segments:
+        if key_info and key_info[0] not in key_cache:
+            _, key_bytes, _ = _fetch_bytes_smart(key_info[0], headers, timeout=20)
+            key_cache[key_info[0]] = key_bytes
+
+    init_bytes = b""
+    if init_uri:
+        _, init_bytes, _ = _fetch_bytes_smart(init_uri, headers, timeout=20)
+
+    return segments, key_cache, init_bytes
+
+
 def _download_hls_pure_python(
     media_url: str,
     out_path: Path,
     headers: dict[str, str],
     progress_cb: ProgressCallback | None = None,
     cancel_check: CancelCheck | None = None,
+    refresh_cb: RefreshCallback | None = None,
 ) -> Path:
-    """Pure-Python HLS downloader fallback for hosts without ffmpeg."""
-    with httpx.Client(timeout=30, follow_redirects=True, proxy=settings.proxy_url) as client:
-        pl_resp = client.get(media_url, headers=headers)
-        pl_resp.raise_for_status()
-        playlist_url = str(pl_resp.url)
-        text = pl_resp.text
+    """Pure-Python 6-worker HLS downloader with curl_cffi, 4x retry, playlist refresh, and resume."""
+    segments, key_cache, init_bytes = _parse_hls_media_playlist(media_url, headers)
+    total_segs = len(segments)
+    ts_path = out_path.with_suffix(".ts") if not init_bytes else out_path
 
-        # If master playlist, pick highest bandwidth stream.
-        if "#EXT-X-STREAM-INF" in text:
-            best_bw = -1
-            best_uri = ""
-            lines = [l.strip() for l in text.splitlines() if l.strip()]
-            for i, line in enumerate(lines):
-                if line.startswith("#EXT-X-STREAM-INF:") and i + 1 < len(lines):
-                    attrs = _parse_attr_list(line.split(":", 1)[1])
-                    bw = int(attrs.get("BANDWIDTH", "0") or 0)
-                    nxt = lines[i + 1]
-                    if not nxt.startswith("#") and bw >= best_bw:
-                        best_bw = bw
-                        best_uri = urljoin(playlist_url, nxt)
-            if not best_uri:
-                raise RuntimeError("No stream found in HLS master playlist.")
-            pl_resp = client.get(best_uri, headers=headers)
-            pl_resp.raise_for_status()
-            playlist_url = str(pl_resp.url)
-            text = pl_resp.text
+    state_lock = threading.Lock()
+    shared_state: dict[str, Any] = {
+        "segments": segments,
+        "key_cache": key_cache,
+        "headers": dict(headers),
+        "refreshed_at": 0.0,
+    }
+    speed_tracker = _SpeedTracker()
 
-        segments: list[tuple[str, tuple[str, bytes | None] | None, int]] = []
-        current_key: tuple[str, bytes | None] | None = None
-        media_seq = 0
-        init_uri: str | None = None
+    def _try_refresh_playlist() -> bool:
+        if not refresh_cb:
+            return False
+        with state_lock:
+            now = time.monotonic()
+            if now - shared_state["refreshed_at"] < 15.0:
+                return True
+            refreshed = refresh_cb()
+            if not refreshed:
+                return False
+            new_url, new_headers = refreshed
+            try:
+                new_segs, new_keys, _ = _parse_hls_media_playlist(new_url, new_headers)
+                if len(new_segs) >= total_segs:
+                    shared_state["segments"] = new_segs
+                    shared_state["key_cache"].update(new_keys)
+                    shared_state["headers"] = new_headers
+                    shared_state["refreshed_at"] = now
+                    return True
+            except Exception:
+                return False
+        return False
 
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
-                val = line.split(":", 1)[1].strip()
-                if val.isdigit():
-                    media_seq = int(val)
-            elif line.startswith("#EXT-X-MAP:"):
-                attrs = _parse_attr_list(line.split(":", 1)[1])
-                if attrs.get("URI"):
-                    init_uri = urljoin(playlist_url, attrs["URI"])
-            elif line.startswith("#EXT-X-KEY:"):
-                attrs = _parse_attr_list(line.split(":", 1)[1])
-                method = attrs.get("METHOD", "NONE").upper()
-                if method == "NONE":
-                    current_key = None
-                elif method == "AES-128" and attrs.get("URI"):
-                    key_url = urljoin(playlist_url, attrs["URI"])
-                    iv_bytes: bytes | None = None
-                    if attrs.get("IV"):
-                        iv_hex = attrs["IV"].lower().removeprefix("0x").zfill(32)
-                        iv_bytes = bytes.fromhex(iv_hex)
-                    current_key = (key_url, iv_bytes)
-            elif not line.startswith("#"):
-                seg_url = urljoin(playlist_url, line)
-                segments.append((seg_url, current_key, media_seq + len(segments)))
-
-        if not segments:
-            raise RuntimeError("HLS playlist contains no downloadable segments.")
-
-        key_cache: dict[str, bytes] = {}
-        for _, key_info, _ in segments:
-            if key_info and key_info[0] not in key_cache:
-                k_resp = client.get(key_info[0], headers=headers)
-                k_resp.raise_for_status()
-                key_cache[key_info[0]] = k_resp.content
-
-        init_bytes = b""
-        if init_uri:
-            init_resp = client.get(init_uri, headers=headers)
-            init_resp.raise_for_status()
-            init_bytes = init_resp.content
-
-    def _fetch_seg(item: tuple[int, str, tuple[str, bytes | None] | None, int]) -> tuple[int, bytes]:
-        idx, seg_url, key_info, seq_num = item
-        data = b""
+    def _fetch_seg(idx: int) -> tuple[int, bytes]:
         last_exc: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(5):  # initial + 4 retries
             if cancel_check and cancel_check():
                 raise DownloadCancelledError("Download cancelled by user.")
+            with state_lock:
+                seg_url, key_info, seq_num = shared_state["segments"][idx]
+                cur_headers = dict(shared_state["headers"])
             try:
-                with httpx.Client(timeout=30, follow_redirects=True, proxy=settings.proxy_url) as seg_client:
-                    r = seg_client.get(seg_url, headers=headers)
-                    r.raise_for_status()
-                    data = r.content
-                    last_exc = None
-                    break
-            except DownloadCancelledError:
+                _, data, _ = _fetch_bytes_smart(seg_url, cur_headers, timeout=30)
+                if not data:
+                    raise RuntimeError("Empty HLS segment received.")
+                if key_info:
+                    key_url, iv_bytes = key_info
+                    with state_lock:
+                        key = shared_state["key_cache"][key_url]
+                    iv = iv_bytes if iv_bytes is not None else seq_num.to_bytes(16, "big")
+                    data = _decrypt_aes128(data, key, iv)
+                return idx, data
+            except (DownloadCancelledError, DownloadTimeoutError):
                 raise
             except Exception as exc:
                 last_exc = exc
-                time.sleep(0.8 * (attempt + 1))
-        if last_exc is not None:
-            raise last_exc
-        if key_info:
-            key_url, iv_bytes = key_info
-            key = key_cache[key_url]
-            iv = iv_bytes if iv_bytes is not None else seq_num.to_bytes(16, "big")
-            data = _decrypt_aes128(data, key, iv)
-        return idx, data
+                if attempt >= 4:
+                    break
+                # Refresh playlist/cookies if segment fails twice (e.g. token expired mid-download).
+                if attempt >= 1:
+                    _try_refresh_playlist()
+                _sleep_cancelable(2.0 * (attempt + 1), cancel_check)
 
-    # Adjust extension to .ts if no ffmpeg remuxer.
-    ts_path = out_path.with_suffix(".ts") if not init_bytes else out_path
-    total_segs = len(segments)
-    tasks = [(i, seg[0], seg[1], seg[2]) for i, seg in enumerate(segments)]
+        raise last_exc or RuntimeError(f"HLS segment {idx} failed after 4 retries.")
+
     pending: dict[int, bytes] = {}
     next_write = 0
     completed = 0
@@ -452,7 +640,7 @@ def _download_hls_pure_python(
             if init_bytes:
                 fh.write(init_bytes)
             with ThreadPoolExecutor(max_workers=6) as pool:
-                for idx, data in pool.map(_fetch_seg, tasks):
+                for idx, data in pool.map(_fetch_seg, range(total_segs)):
                     if cancel_check and cancel_check():
                         raise DownloadCancelledError("Download cancelled by user.")
                     pending[idx] = data
@@ -461,16 +649,17 @@ def _download_hls_pure_python(
                     while next_write in pending:
                         fh.write(pending.pop(next_write))
                         next_write += 1
+                    spd = speed_tracker.update(downloaded_bytes)
                     if progress_cb:
                         pct = (completed * 100.0) / total_segs
-                        progress_cb(min(pct, 99.0), downloaded_bytes, None, None)
+                        progress_cb(min(pct, 99.0), downloaded_bytes, None, spd)
     except (DownloadCancelledError, DownloadTimeoutError):
         ts_path.unlink(missing_ok=True)
         raise
 
     if progress_cb:
         size = ts_path.stat().st_size
-        progress_cb(100.0, size, size, None)
+        progress_cb(100.0, size, size, speed_tracker.update(size))
     return ts_path
 
 
@@ -508,6 +697,9 @@ def _download_with_ytdlp(
         "merge_output_format": "mp4",
         "http_headers": headers,
         "concurrent_fragment_downloads": 6,
+        "retries": 4,
+        "fragment_retries": 4,
+        "continuedl": True,
         "progress_hooks": [_hook],
     }
     if settings.ffmpeg_path:
@@ -546,7 +738,7 @@ def download_media(
     progress_cb: ProgressCallback | None = None,
     cancel_check: CancelCheck | None = None,
 ) -> Path:
-    """Download media file to output_dir using the optimal engine for its protocol."""
+    """Download media file to output_dir using the optimal engine with smart retry/resume."""
     target_dir = output_dir or settings.download_dir
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -558,6 +750,7 @@ def download_media(
     req_headers = _build_req_headers(headers)
     out_path = _make_unique_path(target_dir, title, ext)
     stem_path = out_path.with_suffix("")
+    refresh_cb = _make_default_refresher(source_url, format_id, protocol)
 
     if protocol == "ytdlp" or format_id == "ytdlp-best-merged":
         fmt_spec = "bestvideo+bestaudio/best" if settings.ffmpeg_path else "best"
@@ -568,17 +761,18 @@ def download_media(
             try:
                 return _download_hls_ffmpeg(media_url, out_path, req_headers, progress_cb)
             except Exception:
-                # Fallback to yt-dlp for resilient HLS/DASH segment handling.
                 try:
                     return _download_with_ytdlp(media_url, stem_path, "best", req_headers, progress_cb, cancel_check)
-                except DownloadCancelledError:
+                except (DownloadCancelledError, DownloadTimeoutError):
                     raise
                 except Exception:
                     if protocol == "hls":
-                        return _download_hls_pure_python(media_url, out_path, req_headers, progress_cb, cancel_check)
+                        return _download_hls_pure_python(
+                            media_url, out_path, req_headers, progress_cb, cancel_check, refresh_cb
+                        )
                     raise
         if protocol == "hls":
-            return _download_hls_pure_python(media_url, out_path, req_headers, progress_cb, cancel_check)
+            return _download_hls_pure_python(media_url, out_path, req_headers, progress_cb, cancel_check, refresh_cb)
         return _download_with_ytdlp(media_url, stem_path, "best", req_headers, progress_cb, cancel_check)
 
-    return _download_http_stream(media_url, out_path, req_headers, progress_cb, cancel_check)
+    return _download_http_stream(media_url, out_path, req_headers, progress_cb, cancel_check, refresh_cb)
