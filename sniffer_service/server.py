@@ -264,12 +264,19 @@ def sniff():
                 if captured:
                     break
 
-            # Poll up to 8s for late-loading player iframes (exits immediately once a stream is captured).
-            for _wait in range(8):
+            # Poll up to 10s for late-loading player iframes (exits immediately once a stream is captured).
+            for _wait in range(10):
                 if captured:
                     break
                 page.wait_for_timeout(1000)
                 for frame in list(page.frames):
+                    try:
+                        # Retry clicking .video-link if inner iframe finished binding click handler late.
+                        vl = frame.locator(".video-link").first
+                        if vl.is_visible(timeout=150):
+                            vl.click(timeout=400, force=True)
+                    except Exception:
+                        pass
                     try:
                         frame.evaluate(
                             "document.querySelectorAll('video').forEach(v => { try { v.muted = true; v.play(); } catch(e){} })"
