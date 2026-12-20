@@ -137,20 +137,35 @@ def sniff():
             target_root = ".".join(target_host.split(".")[-2:]) if "." in target_host else target_host
 
             def _route_filter(route):
-                req = route.request
-                r_url = req.url
-                low = r_url.lower()
-                if any(ad in low for ad in _AD_DOMAINS):
-                    route.abort()
-                    return
-                if req.is_navigation_request() and req.frame == page.main_frame:
-                    r_host = (urlparse(r_url).hostname or "").lower()
-                    if r_host and target_root and not r_host.endswith(target_root) and r_url != url:
+                try:
+                    req = route.request
+                    r_url = req.url
+                    low = r_url.lower()
+                    if any(ad in low for ad in _AD_DOMAINS):
                         route.abort()
                         return
-                route.continue_()
+                    if req.resource_type in {"image", "font", "stylesheet"}:
+                        route.abort()
+                        return
+                    if req.is_navigation_request():
+                        is_main = False
+                        try:
+                            is_main = req.frame == page.main_frame
+                        except Exception:
+                            is_main = False
+                        if is_main:
+                            r_host = (urlparse(r_url).hostname or "").lower()
+                            if r_host and target_root and not r_host.endswith(target_root) and r_url != url:
+                                route.abort()
+                                return
+                    route.continue_()
+                except Exception:
+                    try:
+                        route.continue_()
+                    except Exception:
+                        pass
 
-            context.route("**/*", _route_filter)
+            page.route("**/*", _route_filter)
 
             def _on_response(response):
                 try:
@@ -188,8 +203,6 @@ def sniff():
                 ".vjs-big-play-button",
                 ".jw-display-icon-container",
                 ".plyr__control--overlaid",
-                ".play-button",
-                ".play",
                 "video",
             )
             for _round in range(2):
@@ -197,21 +210,20 @@ def sniff():
                     for selector in play_selectors:
                         try:
                             loc = frame.locator(selector).first
-                            if loc.is_visible(timeout=300):
-                                loc.click(timeout=800, force=True)
-                                page.wait_for_timeout(1200)
+                            if loc.is_visible(timeout=200):
+                                loc.click(timeout=500, force=True)
+                                page.wait_for_timeout(800)
                         except Exception:
                             pass
-                # Also click center of viewport to trigger invisible overlay/iframe players.
                 try:
                     page.mouse.click(640, 360)
-                    page.wait_for_timeout(1800)
+                    page.wait_for_timeout(1500)
                 except Exception:
                     pass
                 if captured:
                     break
 
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(1500)
 
             for frame in page.frames:
                 debug_frames.append(frame.url)
