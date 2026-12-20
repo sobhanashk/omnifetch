@@ -38,6 +38,25 @@ def _is_public_url(url: str) -> bool:
     return True
 
 
+def _is_media_response(url: str, status: int, ct: str, cl: int, has_cr: bool) -> bool:
+    low = url.lower()
+    if any(bad in low for bad in ("preview", "thumb", "sprite", "doubleclick", "googlesyndication", ".jpg", ".png", ".gif", ".webp", ".svg", ".css", ".woff")):
+        return False
+    path_only = low.split("?", 1)[0]
+    if ".m3u8" in low or ".mpd" in low:
+        return True
+    if any(path_only.endswith(ext) for ext in (".mp4", ".webm", ".mkv", ".mov", ".m4v", ".flv")):
+        return True
+    if any(k in ct for k in ("mpegurl", "dash+xml", "video/", "audio/mp4")):
+        return True
+    # Catch extensionless video streams (e.g. Range 206 or large octet-stream).
+    if status == 206 and has_cr and "text/" not in ct and "javascript" not in ct:
+        return True
+    if "octet-stream" in ct and cl >= 500_000:
+        return True
+    return False
+
+
 @app.get("/health")
 def health():
     return jsonify({"ok": True, "service": "omnifetch-sniffer"})
@@ -53,12 +72,16 @@ def sniff():
 
     body = request.get_json(silent=True) or {}
     url = str(body.get("url") or "").strip()
-    timeout_s = min(max(int(body.get("timeout") or 25), 10), 45)
+    timeout_s = min(max(int(body.get("timeout") or 30), 10), 50)
+    debug_mode = bool(body.get("debug", False))
     if not url or not _is_public_url(url):
         return jsonify({"error": "Invalid or blocked URL"}), 400
 
     captured: dict[str, dict[str, str]] = {}
+    debug_responses: list[dict[str, object]] = []
+    debug_frames: list[str] = []
     title = "Video"
+    cookie_header = ""
 
     try:
         with sync_playwright() as p:
@@ -70,21 +93,42 @@ def sniff():
                     "--disable-blink-features=AutomationControlled",
                 ],
             )
-            context = browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 720})
+            context = browser.new_context(
+                user_agent=USER_AGENT,
+                viewport={"width": 1280, "height": 720},
+                locale="en-US",
+            )
+            # Hide webdriver flag for basic anti-bot checks.
+            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
             page = context.new_page()
+
+            # Automatically close ad/popunder tabs spawned when clicking play overlays.
+            def _close_popup(new_page):
+                if new_page != page:
+                    try:
+                        new_page.close()
+                    except Exception:
+                        pass
+
+            context.on("page", _close_popup)
 
             def _on_response(response):
                 try:
                     r_url = response.url
-                    ct = response.headers.get("content-type", "").lower()
-                    low = r_url.lower()
-                    is_media = (
-                        ".m3u8" in low
-                        or ".mpd" in low
-                        or any(low.split("?", 1)[0].endswith(ext) for ext in (".mp4", ".webm", ".mkv", ".mov"))
-                        or any(k in ct for k in ("mpegurl", "dash+xml", "video/"))
-                    )
-                    if is_media and r_url.startswith(("http://", "https://")) and "preview" not in low:
+                    if not r_url.startswith(("http://", "https://")):
+                        return
+                    headers = response.headers
+                    ct = headers.get("content-type", "").lower()
+                    cl_raw = headers.get("content-length", "")
+                    cl = int(cl_raw) if cl_raw.isdigit() else 0
+                    has_cr = "content-range" in headers
+                    status = response.status
+
+                    if debug_mode and len(debug_responses) < 60:
+                        if not any(r_url.lower().split("?", 1)[0].endswith(x) for x in (".css", ".png", ".jpg", ".svg", ".woff2", ".ico")):
+                            debug_responses.append({"status": status, "ct": ct[:40], "cl": cl, "url": r_url[:180]})
+
+                    if _is_media_response(r_url, status, ct, cl, has_cr):
                         captured[r_url] = {
                             "ct": ct,
                             "referer": response.request.headers.get("referer", url),
@@ -97,27 +141,44 @@ def sniff():
             page.wait_for_timeout(3000)
             title = page.title() or title
 
-            for selector in (
+            # Click play buttons across top page AND all child iframes (twice to dismiss ad overlay).
+            play_selectors = (
+                ".video-link",
                 "button[aria-label*='Play' i]",
                 ".vjs-big-play-button",
                 ".jw-display-icon-container",
                 ".plyr__control--overlaid",
-                ".video-link",
+                ".play-button",
+                ".play",
                 "video",
-            ):
+            )
+            for _round in range(2):
+                for frame in list(page.frames):
+                    for selector in play_selectors:
+                        try:
+                            loc = frame.locator(selector).first
+                            if loc.is_visible(timeout=300):
+                                loc.click(timeout=800, force=True)
+                                page.wait_for_timeout(1200)
+                        except Exception:
+                            pass
+                # Also click center of viewport to trigger invisible overlay/iframe players.
                 try:
-                    loc = page.locator(selector).first
-                    if loc.is_visible(timeout=500):
-                        loc.click(timeout=1000)
-                        page.wait_for_timeout(2000)
+                    page.mouse.click(640, 360)
+                    page.wait_for_timeout(1800)
                 except Exception:
                     pass
+                if captured:
+                    break
+
+            page.wait_for_timeout(2000)
 
             for frame in page.frames:
+                debug_frames.append(frame.url)
                 try:
                     srcs = frame.eval_on_selector_all(
                         "video, video source, source",
-                        "els => els.map(e => e.src || e.getAttribute('src') || '').filter(Boolean)",
+                        "els => els.map(e => e.currentSrc || e.src || e.getAttribute('src') || '').filter(Boolean)",
                     )
                     for s in srcs:
                         if isinstance(s, str) and s.startswith(("http://", "https://")):
@@ -149,7 +210,11 @@ def sniff():
             }
         )
 
-    return jsonify({"title": title, "formats": formats})
+    out = {"title": title, "formats": formats}
+    if debug_mode:
+        out["debug_frames"] = debug_frames
+        out["debug_responses"] = debug_responses
+    return jsonify(out)
 
 
 if __name__ == "__main__":
